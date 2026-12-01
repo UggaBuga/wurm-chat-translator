@@ -34,16 +34,29 @@ python test_<feature>_gui.py       # каждый дым-тест отдельн
 
 ## Сборка exe
 
-PyInstaller, onefile, curl и звуки вкладываются ресурсами:
+PyInstaller. Основной формат — **onedir** (папка: exe + `_internal`): нет
+распаковки во Temp при старте, антивирус не ест DLL из `_MEI`, запуск
+быстрее. Релизный ассет — zip с содержимым папки. Дополнительно собирается
+**onefile**-exe для миграции пользователей со старых версий (один релиз).
 
 ```bash
 pip install pyinstaller
+# основная поставка: папка + zip
+pyinstaller --onedir --windowed --name WurmChatTranslator ^
+  --distpath dist_onedir --add-binary curlbin;curlbin ^
+  --add-data sounds;sounds wurm_chat_gui.py
+# zip с содержимым dist_onedir\WurmChatTranslator (exe в корне архива)
+# миграционный ассет: одиночный exe
 pyinstaller --onefile --windowed --name WurmChatTranslator ^
-  --add-binary curlbin;curlbin --add-data sounds;sounds ^
-  wurm_chat_gui.py
+  --distpath dist_onefile --add-binary curlbin;curlbin ^
+  --add-data sounds;sounds wurm_chat_gui.py
 ```
 
 Собранный exe обязан пройти `WurmChatTranslator.exe --test` до публикации.
+Обновление: приложение скачивает `WurmChatTranslator.zip` последнего
+релиза, PowerShell-помощник бэкапит exe и `_internal`, распаковывает zip
+в папку программы (конфиги не трогает), запускает новую версию (до 3
+попыток), при неудаче откатывается и кладёт маркер `*.update_failed`.
 
 ## Конвенции (менять только согласовав с владельцем)
 
@@ -51,7 +64,9 @@ pyinstaller --onefile --windowed --name WurmChatTranslator ^
 - **i18n**: интерфейс на 7 языков — ru, en, pt, de, es, fr, zh. Новый
   строковый ключ добавляется сразу во все семь блоков `I18N` (самотест
   это проверяет). README и интерфейс — на русском и португальском.
-- **Релизы**: описание на RU/EN/PT, ассет `WurmChatTranslator.exe`.
+- **Релизы**: описание на RU/EN/PT, ассеты `WurmChatTranslator.zip`
+  (onedir, основной) и `WurmChatTranslator.exe` (onefile, только для
+  миграции со старых версий; убрать, когда все перейдут на ≥1.7.8.0).
   Скриншоты в релиз не кладём (только по личному запросу владельца).
 - **Конфиг пользователя** хранится рядом с exe (восстановление галочек
   между сеансами обязательно для новых опций).
@@ -67,10 +82,11 @@ pyinstaller --onefile --windowed --name WurmChatTranslator ^
 
 ## Известные грабли
 
-- Антивирус на машине пользователя может съесть DLL при первом запуске
-  свежего exe (диалог «Failed to load Python DLL») — повторный запуск
-  обычно работает; помощник автообновления перезапускает до 3 раз.
+- Антивирус на машине пользователя мог съесть DLL при первом запуске
+  свежего onefile-exe (диалог «Failed to load Python DLL») — поэтому с
+  1.7.8.0 основная сборка onedir (папка, без распаковки во Temp).
 - PowerShell-помощник обновления: ps1 без BOM читается как ANSI и портит
-  кириллицу в путях — BOM обязателен.
+  кириллицу в путях — BOM обязателен. Пути с кириллицей в командной
+  строке планировщика задач тоже ломаются — держать скрипты в ASCII-путях.
 - Проверка обновлений и API перевода ходят через вложенный curl
   (системный curl — запасной вариант).

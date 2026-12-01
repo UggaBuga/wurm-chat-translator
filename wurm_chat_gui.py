@@ -51,7 +51,7 @@ except Exception:                     # pystray не обязателен — б
     HAVE_TRAY = False
 
 APP_TITLE = "Wurm Chat — переводчик"
-APP_VERSION = "1.7.7.14"
+APP_VERSION = "1.7.8.0"
 # В exe (PyInstaller) __file__ живёт во временной папке распаковки — пути к
 # конфигу и debug-логу берём рядом с исполняемым файлом.
 APP_DIR = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
@@ -165,8 +165,12 @@ sys.excepthook = _excepthook
 # Репозиторий проекта — для проверки обновлений
 GITHUB_REPO = "UggaBuga/wurm-chat-translator"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
-LATEST_EXE_URL = (f"https://github.com/{GITHUB_REPO}/releases/latest/"
-                  f"download/WurmChatTranslator.exe")
+# Сборка с версии 1.7.8.0 — «папка» (onedir): exe + _internal рядом, никакой
+# распаковки во Temp при каждом старте (антивирус больше не ест DLL из _MEI).
+# Релиз распространяется zip-архивом; рядом с релизом остаётся одиночный exe
+# только ради миграции пользователей со старых версий.
+LATEST_ZIP_URL = (f"https://github.com/{GITHUB_REPO}/releases/latest/"
+                  f"download/WurmChatTranslator.zip")
 
 
 def parse_version(text):
@@ -176,7 +180,7 @@ def parse_version(text):
 
 
 def latest_release_info(timeout=8):
-    """(версия, размер exe-ассета) последнего релиза или None (сеть/ошибка).
+    """(версия, размер zip-ассета) последнего релиза или None (сеть/ошибка).
     Размер нужен, чтобы отсечь обрезанное скачивание."""
     try:
         url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -184,7 +188,7 @@ def latest_release_info(timeout=8):
         ver = parse_version(data.get("tag_name") or data.get("name"))
         size = None
         for a in data.get("assets") or []:
-            if a.get("name") == "WurmChatTranslator.exe":
+            if a.get("name") == "WurmChatTranslator.zip":
                 size = a.get("size")
                 break
         return ver, size
@@ -199,25 +203,34 @@ def check_latest_release(timeout=8):
     return info[0] if info else None
 
 
-def _file_is_valid_exe(path, expected_size=None):
-    """Скачанный файл похож на целый exe: есть на диске, начинается с MZ,
-    размер больше 3 МБ и (если известен) совпадает с размером ассета."""
+def _zip_is_valid_update(path, expected_size=None):
+    """Скачанный архив похож на целый пакет обновления: есть на диске,
+    открывается как zip, (если известен) совпадает с размером ассета,
+    внутри — exe и папка _internal (сборка «папка», onedir)."""
     try:
         if not os.path.isfile(path):
             return False
         size = os.path.getsize(path)
-        if size < 3_000_000:
+        if size < 1_000_000:
             return False
         if expected_size and size != expected_size:
             return False
-        with open(path, "rb") as f:
-            return f.read(2) == b"MZ"
-    except OSError:
+        import zipfile
+        with zipfile.ZipFile(path) as z:
+            names = z.namelist()
+            if "WurmChatTranslator.exe" not in names:
+                return False
+            if not any(n.startswith("_internal/") for n in names):
+                return False
+            bad = z.testzip()          # None — все записи читаются
+            return bad is None
+    except Exception:
         return False
 
 
 def download_update(dest, timeout=240, expected_size=None):
-    """Скачать exe последнего релиза в dest. True — файл целый и похож на exe."""
+    """Скачать zip последнего релиза в dest. True — архив целый и похож
+    на пакет обновления (onedir: exe + _internal)."""
     try:
         curl = _find_curl()
         if curl:
@@ -226,7 +239,7 @@ def download_update(dest, timeout=240, expected_size=None):
                 [curl, "-sS", "-f", "-L", "--retry", "2",
                  "--max-time", str(timeout), "-A",
                  "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-                 "-o", dest, LATEST_EXE_URL],
+                 "-o", dest, LATEST_ZIP_URL],
                 capture_output=True, creationflags=cf, timeout=timeout + 15)
             if out.returncode != 0:
                 log_debug(f"автообновление: curl вернул {out.returncode}: "
@@ -235,7 +248,7 @@ def download_update(dest, timeout=240, expected_size=None):
         else:                       # крайний случай — без curl, через urllib
             import urllib.request
             req = urllib.request.Request(
-                LATEST_EXE_URL,
+                LATEST_ZIP_URL,
                 headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
             with urllib.request.urlopen(req, timeout=timeout) as r, \
                     open(dest, "wb") as f:
@@ -244,11 +257,11 @@ def download_update(dest, timeout=240, expected_size=None):
                     if not chunk:
                         break
                     f.write(chunk)
-        ok = _file_is_valid_exe(dest, expected_size)
+        ok = _zip_is_valid_update(dest, expected_size)
         if not ok:
             if os.path.isfile(dest):
                 got = os.path.getsize(dest) if os.path.isfile(dest) else -1
-                log_debug(f"автообновление: файл не прошёл проверку "
+                log_debug(f"автообновление: архив не прошёл проверку "
                           f"(размер {got}, ожидалось {expected_size})")
                 os.remove(dest)
         return ok
@@ -268,33 +281,42 @@ def _ps_quote(path):
 
 
 def build_update_script(exe, tmp, pid, newer):
-    """Скрипт помощника: дождаться выхода старой копии, проверить скачанный
-    файл (существует, начинается с MZ), подменить exe, запустить новую.
-    Первый запуск после обновления иногда падает: антивирус съедает DLL
-    при распаковке (диалог загрузчика «Error») — но повторный запуск
-    проходит. Поэтому при неудаче перезапускаем новый exe до 3 раз,
-    старую версию возвращаем только если все попытки провалились.
-    Любой откат — НЕ молча: возвращаем старую копию, перезапускаем её
-    (пользователь не должен остаться с закрытым приложением) и кладём
-    маркер update_failed — приложение при старте объяснит, что случилось.
-    Процесс к моменту старта может быть уже завершён —
-    Get-Process/Wait-Process терпят это."""
+    """Скрипт помощника для обновления ПАКЕТОМ (onedir): дождаться выхода
+    старой копии, снять резервные копии exe и _internal, распаковать zip
+    в папку программы (конфиги рядом с exe не трогаем), запустить новую.
+    Сборка «папка» не распаковывается во Temp при каждом старте — антивирус
+    больше не выносит DLL из _MEI (корень старой боли «Failed to load
+    Python DLL»). Первый запуск после обновления иногда падает: антивирус
+    долго проверяет новые файлы — поэтому при неудаче перезапускаем новый
+    exe до 3 раз, старую версию возвращаем, только если все попытки
+    провалились. Любой откат — НЕ молча: возвращаем старую копию,
+    перезапускаем её (пользователь не должен остаться с закрытым
+    приложением); если newer задан — кладём маркер update_failed
+    (приложение при старте объяснит, что случилось); newer=None —
+    тихая миграция onefile → onedir без маркера: не вышло — продолжим
+    работать как onefile и попробуем при следующем запуске. Процесс к
+    моменту старта может быть уже завершён — Get-Process/Wait-Process
+    терпят это."""
+    appdir = os.path.dirname(exe)
     bak = exe + ".bak"
+    internal = os.path.join(appdir, "_internal")
+    internal_bak = internal + ".bak"
     marker = exe + ".update_failed"
+    # миграция — без маркера: это не «неудачное обновление», а фоновый
+    # переезд; сообщать пользователю не о чем
+    marker_line = "" if not newer else (
+        f"  Set-Content -LiteralPath '{_ps_quote(marker)}' "
+        f"-Value '{_ps_quote(newer)}' -Encoding ASCII\n")
     return f"""$ErrorActionPreference = 'Stop'
 $old = Get-Process -Id {int(pid)} -ErrorAction SilentlyContinue
 if ($old) {{ try {{ Wait-Process -Id {int(pid)} -Timeout 90 }} catch {{}} }}
 Start-Sleep -Milliseconds 800
 try {{
-  $valid = $false
-  try {{
-    $fs = [System.IO.File]::OpenRead('{_ps_quote(tmp)}')
-    $head = New-Object byte[] 2
-    $n = $fs.Read($head, 0, 2)
-    $fs.Close()
-    $valid = ($n -eq 2 -and $head[0] -eq 77 -and $head[1] -eq 90)
-  }} catch {{}}
-  if (-not $valid) {{ throw 'downloaded file is invalid' }}
+  if (-not (Test-Path -LiteralPath '{_ps_quote(tmp)}')) {{
+    throw 'downloaded archive is missing'
+  }}
+  # резервная копия текущего exe; _internal бэкапим только если он есть
+  # (миграция со старой onefile-сборки — копировать нечего)
   $moved = $false
   for ($i = 0; $i -lt 20; $i++) {{
     try {{
@@ -305,8 +327,17 @@ try {{
       Start-Sleep -Milliseconds 500
     }}
   }}
-  if (-not $moved) {{ throw 'cannot replace exe' }}
-  Move-Item -LiteralPath '{_ps_quote(tmp)}' -Destination '{_ps_quote(exe)}' -Force
+  if (-not $moved) {{ throw 'cannot backup exe' }}
+  if (Test-Path -LiteralPath '{_ps_quote(internal)}') {{
+    Move-Item -LiteralPath '{_ps_quote(internal)}' -Destination '{_ps_quote(internal_bak)}' -Force
+  }}
+  try {{
+    Expand-Archive -LiteralPath '{_ps_quote(tmp)}' -DestinationPath '{_ps_quote(appdir)}' -Force
+  }} catch {{
+    throw 'archive is invalid or cannot be unpacked'
+  }}
+  if (-not (Test-Path -LiteralPath '{_ps_quote(exe)}')) {{ throw 'archive has no exe' }}
+  Remove-Item -LiteralPath '{_ps_quote(tmp)}' -Force -ErrorAction SilentlyContinue
   $ok = $false
   for ($attempt = 0; $attempt -lt 3 -and -not $ok; $attempt++) {{
     $proc = Start-Process '{_ps_quote(exe)}' -PassThru
@@ -328,18 +359,26 @@ try {{
   if (-not $ok) {{
     Start-Sleep -Milliseconds 500
     Move-Item -LiteralPath '{_ps_quote(bak)}' -Destination '{_ps_quote(exe)}' -Force
+    if (Test-Path -LiteralPath '{_ps_quote(internal_bak)}') {{
+      Remove-Item -LiteralPath '{_ps_quote(internal)}' -Recurse -Force -ErrorAction SilentlyContinue
+      Move-Item -LiteralPath '{_ps_quote(internal_bak)}' -Destination '{_ps_quote(internal)}' -Force
+    }}
     throw 'updated exe failed to start'
   }} else {{
     Remove-Item -LiteralPath '{_ps_quote(bak)}' -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath '{_ps_quote(internal_bak)}' -Recurse -Force -ErrorAction SilentlyContinue
   }}
 }} catch {{
   if (Test-Path -LiteralPath '{_ps_quote(bak)}') {{
     Move-Item -LiteralPath '{_ps_quote(bak)}' -Destination '{_ps_quote(exe)}' -Force -ErrorAction SilentlyContinue
   }}
+  if (Test-Path -LiteralPath '{_ps_quote(internal_bak)}') {{
+    Remove-Item -LiteralPath '{_ps_quote(internal)}' -Recurse -Force -ErrorAction SilentlyContinue
+    Move-Item -LiteralPath '{_ps_quote(internal_bak)}' -Destination '{_ps_quote(internal)}' -Force
+  }}
   Remove-Item -LiteralPath '{_ps_quote(tmp)}' -Force -ErrorAction SilentlyContinue
-  # откат — не молча: маркер + перезапуск прежней версии
-  Set-Content -LiteralPath '{_ps_quote(marker)}' -Value '{_ps_quote(newer)}' -Encoding ASCII
-  try {{ Start-Process '{_ps_quote(exe)}' }} catch {{}}
+  # откат — не молча: маркер (для обновления) + перезапуск прежней версии
+  {marker_line}  try {{ Start-Process '{_ps_quote(exe)}' }} catch {{}}
 }}
 Remove-Item $PSCommandPath -Force -ErrorAction SilentlyContinue
 """
@@ -347,7 +386,8 @@ Remove-Item $PSCommandPath -Force -ErrorAction SilentlyContinue
 
 def spawn_update_helper(exe, tmp, newer):
     """Запустить отсоединённого помощника, который дождётся нашего выхода,
-    заменит exe свежескачанным и стартанёт его. True — помощник запущен."""
+    распакует скачанный zip в папку программы (с резервными копиями и
+    откатом) и стартанёт новую версию. True — помощник запущен."""
     try:
         script = build_update_script(exe, tmp, os.getpid(), newer)
         fd, ps1 = tempfile.mkstemp(prefix="wct_update_", suffix=".ps1")
@@ -367,6 +407,13 @@ def spawn_update_helper(exe, tmp, newer):
     except Exception as exc:
         log_debug(f"автообновление: помощник не запущен: {exc!r}")
         return False
+
+
+def spawn_migrate_helper(exe, tmp):
+    """Тихая миграция onefile → onedir: тот же помощник, но без маркера
+    неудачи (newer=None) — не вышло, продолжим работать как onefile и
+    попробуем при следующем запуске."""
+    return spawn_update_helper(exe, tmp, None)
 
 # Корни установки Wurm Online: Steam-версия и автономный клиент с сайта
 # (у него данные лежат в домашней папке пользователя). Подпапка игрока
@@ -993,8 +1040,9 @@ _alert_last_fired = {}          # (channel, pattern) -> time.monotonic()
 
 def channel_flag(value, channel):
     """Разрешён ли канал для звука/уведомлений: только если он в списке.
-    Отсутствие ключа или None — ничего не разрешено (по умолчанию тихо)."""
-    if not value:
+    Отсутствие ключа или None — ничего не разрешено (по умолчанию тихо).
+    Не-список в конфиге (порча файла) трактуем как «ничего не разрешено»."""
+    if not isinstance(value, list):
         return False
     return channel in value
 
@@ -2072,7 +2120,13 @@ class TranslateWorker(threading.Thread):
             trade_prefixed = channel == "Trade" and bool(RE_TRADE_PREFIX.match(body))
             if (self.target_lang == "ru" and re.search(r"[А-Яа-яЁё]", body)
                     and not trade_prefixed):
-                translated = body  # уже на русском — перевод не нужен
+                # уже на русском — перевод не нужен, но валюта оформляется
+                # словами и здесь: «20s» -> «20 серебра» (при выкл. опции
+                # токены возвращаются как есть)
+                body_t, cur_amounts = currency_protect(body)
+                translated = currency_restore(
+                    body_t, cur_amounts,
+                    self.target_lang if use_currency else None)
                 src_lang = "ru"
             elif body in self.cache:
                 translated, src_lang = self.cache[body]   # в кэше — уже финальный вид
@@ -2107,12 +2161,8 @@ class TranslateWorker(threading.Thread):
                         self.cache.pop(next(iter(self.cache)))
         elif keep_as_is:
             translated = body   # языковой канал с выключенным переводом — как есть
-        # сообщение «уже на русском»: валюта всё равно оформляется словами
-        if (translated is not None and cur_amounts
-                and body not in self.cache):
-            translated = currency_restore(translated, cur_amounts,
-                                          self.target_lang if use_currency
-                                          else None)
+        # (мёртвая ветка «валюта в уже-русских сообщениях» удалена: теперь
+        # она обрабатывается сразу в ветке русских сообщений выше)
 
         if past_tok is not None:
             self.done.put(("past_done", past_tok, client_idx, channel, t,
@@ -2171,6 +2221,28 @@ def load_config():
             raw = {}
     cfg = dict(DEFAULTS)
     cfg.update({k: v for k, v in raw.items() if k in DEFAULTS})
+    # Валидация типов: порча файла конфигурации (ручная правка, оборванное
+    # сохранение) не должна ронять приложение на старте — невалидное
+    # отбрасываем, пустые имена/пути подставятся дальше по коду
+    clients = cfg.get("clients")
+    if not isinstance(clients, list):
+        clients = []
+    clean_clients = []
+    for c in clients:
+        if not isinstance(c, dict):
+            continue
+        clean_clients.append({
+            "name": c.get("name") if isinstance(c.get("name"), str) else "",
+            "path": c.get("path") if isinstance(c.get("path"), str) else "",
+        })
+    cfg["clients"] = clean_clients
+    # списковые ключи: не-список = сброс (для сигналов — к значению по
+    # умолчанию, оно добавится ниже при первом сохранении)
+    for key in ("no_translate_channels", "sound_channels", "notify_channels"):
+        if not isinstance(cfg.get(key), list):
+            cfg[key] = []
+    if not isinstance(cfg.get("alerts"), list):
+        cfg["alerts"] = list(DEFAULTS["alerts"])
     # Миграция: общий флаг translate_lang_channels (до 1.7.7.6) уступил место
     # поканальному выключению перевода. Был False или ключа нет — национальные
     # чаты («Russian GL») выключены; был True — пользователь явно включал
@@ -3770,6 +3842,31 @@ def run_gui():
             log_debug(f"маркер неудачного обновления: {exc!r}")
     root.after(400, check_update_failure_marker)
 
+    # ---------------- тихая миграция onefile → onedir ----------------
+    # Однофайловая сборка при каждом старте распаковывает себя во
+    # Temp\_MEI — антивирус выносит Python DLL, старт падает. Поэтому
+    # onefile-версия при первом запуске сама фоном качает zip последнего
+    # релиза и мигрирует себя в папочную раскладку (exe + _internal) рядом
+    # с собой, затем перезапускается уже папочной. Без сети / при сбое
+    # молча продолжает работать как onefile и попробует снова при
+    # следующем запуске. shutdown_for_update определён ниже — вызов через
+    # root.after безопасен (выполнится после построения интерфейса).
+    def maybe_self_migrate():
+        if not getattr(sys, "frozen", False) or not hasattr(sys, "_MEIPASS"):
+            return                      # только onefile-сборка
+        def work():
+            tmp = sys.executable + ".migrate.zip"
+            ok = download_update(tmp)
+            if not ok:
+                log_debug("миграция: zip не скачался — работаем как onefile")
+                return
+            if spawn_migrate_helper(sys.executable, tmp):
+                log_debug("миграция: помощник запущен, перезапуск "
+                          "в папочной раскладке")
+                root.after(800, shutdown_for_update)
+        threading.Thread(target=work, daemon=True).start()
+    root.after(2000, maybe_self_migrate)
+
     stop_event = threading.Event()
     state = {"running": False, "watchers": [], "worker": None,
              "raw": queue.Queue(), "done": queue.Queue()}
@@ -3883,7 +3980,10 @@ def run_gui():
     import collections
     alert_log = collections.deque(maxlen=200)   # журнал срабатываний сигналов
     entry_starts = {}          # виджет чата -> номера строк, с которых начинаются
-                               # записи history (в том же порядке) — для ПКМ
+                               # записи (в том же порядке) — для ПКМ
+    entry_meta = {}            # виджет чата -> сами записи, параллельно
+                               # entry_starts: история И блок «прошлого»,
+                               # чтобы ПКМ работал и по раскопанным строкам
 
     def chat_context_menu(event, client_idx, channel):
         """ПКМ по сообщению: «Ответить» — переключить панель ответа на язык,
@@ -3894,34 +3994,54 @@ def run_gui():
         except Exception:
             return
         starts = entry_starts.get(txt) or []
+        meta = entry_meta.get(txt) or []
         idx = None
         for i, s in enumerate(starts):
             if s <= line:
                 idx = i
             else:
                 break
-        if idx is None:
+        if idx is None or idx >= len(meta):
             log_debug(f"пкм {channel}: строка {line} вне записей "
-                      f"(starts={starts[:5]}…)")
+                      f"(starts={starts[:5]}…, записей={len(meta)})")
             return
-        entries = history.get((client_idx, channel)) or []
-        if idx >= len(entries):
-            log_debug(f"пкм {channel}: idx={idx} >= записей {len(entries)}")
-            return
-        _t, _name, original, translated, src = entries[idx]
-        # меню только для реально переведённых с иностранного языка сообщений
-        if not (translated and translated != original
-                and src in SUPPORTED_LANGS):
-            log_debug(f"пкм {channel}: меню скрыто — src={src!r}, "
-                      f"translated={translated!r:.80}, original={original!r:.80}")
+        _t, name, original, translated, src = meta[idx]
+        # системная строка без автора — отвечать некому; для всех остальных
+        # сообщений меню есть ВСЕГДА, независимо от настроек перевода канала:
+        # и в выключенных из перевода, и в уже-русских, и в н переведённых
+        if not name:
+            log_debug(f"пкм {channel}: меню скрыто — системная строка")
             return
         log_debug(f"пкм {channel}: меню показано, src={src!r}")
 
         def reply_to():
-            log_debug(f"пкм {channel}: «ответить» нажато, dst={src}")
-            reply_dst_var.set(src)
-            reply_save_langs()          # сохранит выбор и пересчитает текст
+            # язык, НА который переведём ответ, — язык сообщения, на которое
+            # отвечаем (ввод — всегда на языке клиента, его не трогаем).
+            # У переведённых сообщений язык уже известен (src); сообщение из
+            # канала «как есть» не переводилось — определяем язык штатным
+            # детектом переводчика; не определился — оставляем выбор
+            # пользователя в панели ответа без изменений
             reply_entry.focus_set()     # курсор — сразу в поле ответа
+            if src in SUPPORTED_LANGS:
+                reply_dst_var.set(src)
+                reply_save_langs()      # сохранит выбор и пересчитает текст
+                log_debug(f"пкм {channel}: «ответить» нажато, dst={src}")
+                return
+            if not (original or "").strip():
+                return
+            # детект — в фоновом потоке: сеть может думать до ~12 с
+            # (gtx 6 с + фолбэк MyMemory ещё ~6 с), GUI морозить нельзя.
+            # Результат — через очередь в poll(): tkinter не потокобезопасен,
+            # из фонового потока даже root.after вызывать нельзя
+            def work():
+                try:
+                    _t, detected = translate_auto(original, dst=target_lang)
+                except Exception as exc:
+                    log_debug(f"пкм {channel}: детект языка не вышел: {exc!r}")
+                    return
+                if detected in SUPPORTED_LANGS:
+                    reply_detect_q.put(detected)
+            threading.Thread(target=work, daemon=True).start()
 
         menu = tk.Menu(root, tearoff=0)
         menu.add_command(label=tr("ctx_reply"), command=reply_to)
@@ -4498,12 +4618,14 @@ def run_gui():
     def clear_all():
         for key in list(history):
             history[key].clear()
+        past.clear()            # иначе блок «прошлого» воскреснет при перерисовке
         for ui in clients_ui:
             for _ch, (w, _f) in ui["tabs"].items():
                 w.config(state="normal")
                 w.delete("1.0", "end")
                 w.config(state="disabled")
                 entry_starts[w] = []
+                entry_meta[w] = []
 
     clear_btn = ttk.Button(controls_row, text=tr("btn_clear"), command=clear_all)
     clear_btn.pack(side="right", padx=4)
@@ -4628,6 +4750,7 @@ def run_gui():
         # запоминаем строку, с которой начнётся запись — по ней ПКМ найдёт её
         start_line = int(str(txt.index("end-1c")).split(".")[0])
         entry_starts.setdefault(txt, []).append(start_line)
+        entry_meta.setdefault(txt, []).append(entry)
         # упоминание имени персонажа этого клиента (кроме его же сообщений) —
         # подсвечиваем, чтобы в шумном чате было видно «обратились ко мне»
         mention = False
@@ -4672,6 +4795,10 @@ def run_gui():
         со стилем past — сразу ясно, что строка не из текущего потока."""
         gap = "\n" if cfg.get("gap_lines", True) else ""
         t, name, original, translated, _src = entry
+        # запись «прошлого» — такая же цель для ПКМ, как и живая: запоминаем
+        start_line = int(str(txt.index("end-1c")).split(".")[0])
+        entry_starts.setdefault(txt, []).append(start_line)
+        entry_meta.setdefault(txt, []).append(entry)
         if t:
             txt.insert("end", f"[{t}] ", ("time", "past"))
         if name:
@@ -4708,6 +4835,7 @@ def run_gui():
         txt.config(state="normal")
         txt.delete("1.0", "end")
         entry_starts[txt] = []
+        entry_meta[txt] = []
         block = past.get((client_idx, channel))
         has_past = bool(block and (block.get("entries")
                                    or block.get("header")))
@@ -4943,6 +5071,7 @@ def run_gui():
                     # инкрементально: удаляем из виджета только вытесненное,
                     # а не перерисовываем все 1000 записей заново
                     del starts[:overflow]
+                    del entry_meta.setdefault(txt, [])[:overflow]
                     txt.config(state="normal")
                     if starts and starts[0] > 1:
                         first = starts[0]
@@ -5134,6 +5263,16 @@ def run_gui():
                         return
             except queue.Empty:
                 pass
+            # детект языка для ПКМ «Ответить»: фоновый поток кладёт сюда,
+            # применяем в GUI-потоке (tkinter не потокобезопасен)
+            try:
+                while True:
+                    d = reply_detect_q.get_nowait()
+                    reply_dst_var.set(d)
+                    reply_save_langs()
+                    log_debug(f"пкм: детект языка готов, dst={d}")
+            except queue.Empty:
+                pass
             while True:
                 item = state["done"].get_nowait()
                 if item[0] == "error":
@@ -5177,6 +5316,7 @@ def run_gui():
 
     tray_icon = [None]   # список, чтобы замыкание могло заменить значение
     tray_cmds = queue.Queue()   # команды из потока трея → в цикл poll (потокобезопасно)
+    reply_detect_q = queue.Queue()   # детект языка для «Ответить»: фоновый поток → poll
 
     def tray_quit():
         tray_cmds.put("quit")
@@ -5307,7 +5447,7 @@ def run_gui():
         manual=True — запрос по кнопке «Проверить обновления»: полный флоу
         даже при выключенной галочке автообновления (пользователь явно
         попросил). Фоновая проверка при выключенной галочке молчит —
-        без диалогов и без переходов на сайт. asset_size — размер exe-ассета
+        без диалогов и без переходов на сайт. asset_size — размер zip-ассета
         из API, для проверки целостности скачивания."""
         if not getattr(sys, "frozen", False):
             offer_update(latest)
@@ -5338,7 +5478,7 @@ def run_gui():
         на сайт GitHub."""
         import tkinter.messagebox as mb
         exe = sys.executable
-        tmp = exe + ".update"
+        tmp = exe + ".update.zip"
         newer = ".".join(str(x) for x in latest)
         win = tk.Toplevel(root)
         win.title(tr("update_dl_title"))
@@ -6747,14 +6887,15 @@ def self_test():
     # скрипт помощника автообновления: пути экранированы, все шаги на месте
     try:
         s = build_update_script(r"C:\My Apps\WCT.exe",
-                                r"C:\My Apps\WCT.exe.update", 1234, "9.9.9")
+                                r"C:\My Apps\WCT.exe.update.zip", 1234, "9.9.9")
         good = ("Wait-Process -Id 1234" in s
-                and "byte[] 2" in s
-                and "$head[0] -eq 77" in s
                 and "Move-Item -LiteralPath 'C:\\My Apps\\WCT.exe' "
                     "-Destination 'C:\\My Apps\\WCT.exe.bak'" in s
-                and "'C:\\My Apps\\WCT.exe.update' -Destination "
-                    "'C:\\My Apps\\WCT.exe'" in s
+                and "'C:\\My Apps\\_internal' -Destination "
+                    "'C:\\My Apps\\_internal.bak'" in s
+                and "Expand-Archive -LiteralPath "
+                    "'C:\\My Apps\\WCT.exe.update.zip' -DestinationPath "
+                    "'C:\\My Apps'" in s
                 and "Start-Process 'C:\\My Apps\\WCT.exe' -PassThru" in s
                 and "$proc.HasExited" in s
                 and "MainWindowTitle -eq 'Error'" in s
@@ -6767,30 +6908,54 @@ def self_test():
                 and "catch" in s)
         ok &= good
         print(f"  [{'OK ' if good else 'FAIL'}] автообновление: скрипт "
-              f"помощника — ожидание, проверка MZ, замена, запуск, откат")
+              f"помощника — ожидание, резервные копии, распаковка zip, "
+              f"запуск, откат")
     except Exception as exc:
         ok = False
         print(f"  [FAIL] автообновление: {exc}")
-    # проверка целостности скачанного exe: MZ, минимальный размер,
-    # сверка с размером ассета из API
+    # миграция onefile → onedir: тот же помощник, но БЕЗ маркера неудачи
+    # (тихий фоновый переезд: не вышло — продолжим работать как onefile)
+    try:
+        s2 = build_update_script(r"C:\My Apps\WCT.exe",
+                                 r"C:\My Apps\WCT.exe.migrate.zip", 1234, None)
+        good2 = ("Expand-Archive" in s2
+                 and "update_failed" not in s2
+                 and "Start-Process 'C:\\My Apps\\WCT.exe' }" in s2)
+        ok &= good2
+        print(f"  [{'OK ' if good2 else 'FAIL'}] миграция onefile → onedir: "
+              f"скрипт помощника без маркера неудачи")
+    except Exception as exc:
+        ok = False
+        print(f"  [FAIL] миграция: {exc}")
+    # проверка целостности скачанного архива: открывается как zip, внутри
+    # exe и _internal, сверка с размером ассета из API
     try:
         import tempfile as _tf
-        fd_bad, bad = _tf.mkstemp()
-        with os.fdopen(fd_bad, "wb") as _f:
-            _f.write(b"MZ" + b"\0" * 100)
-        fd, good_f = _tf.mkstemp()
-        with os.fdopen(fd, "wb") as _f:
-            _f.write(b"MZ" + b"\0" * (3_500_000))
-        good = (not _file_is_valid_exe(bad)
-                and _file_is_valid_exe(good_f)
-                and _file_is_valid_exe(good_f, 3_500_002)
-                and not _file_is_valid_exe(good_f, 9_000_000)
-                and not _file_is_valid_exe(bad + ".missing"))
+        import zipfile as _zf
+        d_bad = _tf.mkdtemp()
+        bad = os.path.join(d_bad, "bad.zip")
+        with open(bad, "wb") as _f:
+            _f.write(b"MZ" + b"\0" * 3_500_000)
+        d_ok = _tf.mkdtemp()
+        ok_zip = os.path.join(d_ok, "ok.zip")
+        with _zf.ZipFile(ok_zip, "w") as _z:
+            _z.writestr("WurmChatTranslator.exe", b"MZ" + b"\0" * 100)
+            _z.writestr("_internal/python313.dll", b"\0" * 1_100_000)
+        d_noexe = _tf.mkdtemp()
+        noexe_zip = os.path.join(d_noexe, "noexe.zip")
+        with _zf.ZipFile(noexe_zip, "w") as _z:
+            _z.writestr("_internal/python313.dll", b"\0" * 1_100_000)
+        good = (not _zip_is_valid_update(bad)
+                and _zip_is_valid_update(ok_zip)
+                and not _zip_is_valid_update(ok_zip, os.path.getsize(ok_zip) + 1)
+                and not _zip_is_valid_update(noexe_zip)
+                and not _zip_is_valid_update(bad + ".missing"))
         os.unlink(bad)
-        os.unlink(good_f)
+        os.unlink(ok_zip)
+        os.unlink(noexe_zip)
         ok &= good
         print(f"  [{'OK ' if good else 'FAIL'}] автообновление: проверка "
-              f"целостности скачанного файла (MZ, размер)")
+              f"целостности скачанного архива (zip, exe + _internal, размер)")
     except Exception as exc:
         ok = False
         print(f"  [FAIL] автообновление: проверка файла: {exc}")
@@ -6800,7 +6965,8 @@ def self_test():
         latest_release_info.__globals__['_http_get'] = (
             lambda url, timeout=8: json.dumps({
                 "tag_name": "v9.9.9",
-                "assets": [{"name": "WurmChatTranslator.exe", "size": 12345},
+                "assets": [{"name": "WurmChatTranslator.zip", "size": 12345},
+                           {"name": "WurmChatTranslator.exe", "size": 999},
                            {"name": "readme.txt", "size": 1}]}))
         good = (latest_release_info() == ((9, 9, 9), 12345)
                 and check_latest_release() == (9, 9, 9))

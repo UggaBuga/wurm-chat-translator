@@ -51,7 +51,7 @@ except Exception:                     # pystray не обязателен — б
     HAVE_TRAY = False
 
 APP_TITLE = "Wurm Chat — переводчик"
-APP_VERSION = "1.7.8.0"
+APP_VERSION = "1.7.8.1"
 # В exe (PyInstaller) __file__ живёт во временной папке распаковки — пути к
 # конфигу и debug-логу берём рядом с исполняемым файлом.
 APP_DIR = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
@@ -919,7 +919,18 @@ def play_sound(sound_path=None):
         log_debug(f"play_sound: {exc}")
 
 
+_TOAST_MIN_INTERVAL = 4.0   # антиспам тостов: чаще раза в N секунд не показываем
+_toast_last_at = [0.0]
+
+
 def show_notification(title, message):
+    # антиспам: всплеск чата (активный Trade/CA Help с 🔔) не должен плодить
+    # десятки процессов PowerShell и заваливать центр уведомлений
+    now = time.monotonic()
+    if now - _toast_last_at[0] < _TOAST_MIN_INTERVAL:
+        log_debug("тост пропущен (антиспам)")
+        return
+    _toast_last_at[0] = now
     title = xml.sax.saxutils.escape(title)
     message = xml.sax.saxutils.escape(message)
     system = platform.system()
@@ -1263,6 +1274,7 @@ class LogWatcher(threading.Thread):
         self.offsets = {}          # путь -> позиция
         self.pending = {}          # путь -> незавершённый хвост строки
         self.mtimes = {}           # путь -> mtime последнего прочтения
+        self.tails = {}            # путь -> хвост файла (детект same-size rewrite)
         # Файлы, существовавшие при запуске, пропускаем до конца (старая
         # история не нужна). Файлы, появившиеся позже (новая переписка ЛС,
         # лог нового месяца), читаются с самого начала.
@@ -1321,6 +1333,24 @@ class LogWatcher(threading.Thread):
                 if st.st_size < self.offsets[path]:
                     self.offsets[path] = 0   # файл перезаписан
                     self.pending[path] = ""
+                elif (st.st_size == self.offsets[path]
+                        and self.mtimes.get(path) is not None
+                        and self.mtimes.get(path) != st.st_mtime_ns):
+                    # размер тот же, но mtime изменился: файл мог быть
+                    # перезаписан тем же размером (восстановление из бэкапа,
+                    # ручная подмена) — сверяем хвост; расхождение = перечитать
+                    # с начала, иначе новые строки молча потерялись бы
+                    try:
+                        with open(path, "rb") as f:
+                            f.seek(max(0, st.st_size - 128))
+                            tail = f.read()
+                    except OSError:
+                        tail = None
+                    if tail is not None and self.tails.get(path) != tail:
+                        log_debug(f"наблюдатель: {os.path.basename(path)} "
+                                  f"перезаписан тем же размером — перечитываю")
+                        self.offsets[path] = 0
+                        self.pending[path] = ""
                 if (self.mtimes.get(path) == st.st_mtime_ns
                         and st.st_size == self.offsets[path]):
                     continue                # файл не менялся — не открываем
@@ -1331,6 +1361,15 @@ class LogWatcher(threading.Thread):
                         new_data = f.read()
                         if new_data:
                             self.offsets[path] = f.tell()
+                    # хвост для детекта same-size rewrite (см. выше):
+                    # строго в bytes — сверка ниже читает через "rb"; отдельное
+                    # открытие, т.к. в text-режиме seek по байтам недопустим
+                    try:
+                        with open(path, "rb") as fb:
+                            fb.seek(max(0, self.offsets[path] - 128))
+                            self.tails[path] = fb.read()
+                    except OSError:
+                        pass
                     self.mtimes[path] = st.st_mtime_ns
                 except (OSError, PermissionError):
                     continue
@@ -4022,9 +4061,10 @@ def run_gui():
             # детектом переводчика; не определился — оставляем выбор
             # пользователя в панели ответа без изменений
             reply_entry.focus_set()     # курсор — сразу в поле ответа
+            # новый клик отменяет доползающие результаты прошлых детектов
+            reply_detect_gen[0] += 1
             if src in SUPPORTED_LANGS:
-                reply_dst_var.set(src)
-                reply_save_langs()      # сохранит выбор и пересчитает текст
+                reply_set_dst(src)
                 log_debug(f"пкм {channel}: «ответить» нажато, dst={src}")
                 return
             if not (original or "").strip():
@@ -4032,7 +4072,10 @@ def run_gui():
             # детект — в фоновом потоке: сеть может думать до ~12 с
             # (gtx 6 с + фолбэк MyMemory ещё ~6 с), GUI морозить нельзя.
             # Результат — через очередь в poll(): tkinter не потокобезопасен,
-            # из фонового потока даже root.after вызывать нельзя
+            # из фонового потока даже root.after вызывать нельзя. Поколение
+            # (gen) защищает от гонки: устаревший результат отбросится
+            gen = reply_detect_gen[0]
+
             def work():
                 try:
                     _t, detected = translate_auto(original, dst=target_lang)
@@ -4040,7 +4083,7 @@ def run_gui():
                     log_debug(f"пкм {channel}: детект языка не вышел: {exc!r}")
                     return
                 if detected in SUPPORTED_LANGS:
-                    reply_detect_q.put(detected)
+                    reply_detect_q.put((gen, detected))
             threading.Thread(target=work, daemon=True).start()
 
         menu = tk.Menu(root, tearoff=0)
@@ -4436,6 +4479,18 @@ def run_gui():
     reply_src_var = tk.StringVar(
         value=cfg.get("reply_src") or target_lang or "ru")
     reply_dst_var = tk.StringVar(value=cfg.get("reply_dst") or "en")
+    # защита от гонки фонового детекта языка: у каждого клика «Ответить» и
+    # каждого РУЧНОГО выбора языка — своё поколение; прилетевший позже
+    # результат детекта чужого поколения отбрасывается — последний выбор
+    # пользователя всегда важнее доползшего фонового ответа
+    reply_detect_gen = [0]
+    reply_applying = [False]
+
+    def _reply_dst_user_changed(*_a):
+        if not reply_applying[0]:
+            reply_detect_gen[0] += 1
+
+    reply_dst_var.trace_add("write", _reply_dst_user_changed)
     reply_src = ttk.Combobox(reply, textvariable=reply_src_var, values=SUPPORTED_LANGS,
                              state="readonly", width=4)
     reply_src.pack(side="left", padx=(4, 0))
@@ -4510,6 +4565,16 @@ def run_gui():
 
     reply_src.bind("<<ComboboxSelected>>", reply_save_langs)
     reply_dst.bind("<<ComboboxSelected>>", reply_save_langs)
+
+    def reply_set_dst(d):
+        """Поставить язык ответа НЕ считая это ручным выбором (флаг защищает
+        от инвалидации поколения — trace сработает на set, но пропустит)."""
+        reply_applying[0] = True
+        try:
+            reply_dst_var.set(d)
+        finally:
+            reply_applying[0] = False
+        reply_save_langs()
 
     def reply_translate_async(text):
         """Перевод в фоне, результат — в GUI-поток."""
@@ -5264,12 +5329,15 @@ def run_gui():
             except queue.Empty:
                 pass
             # детект языка для ПКМ «Ответить»: фоновый поток кладёт сюда,
-            # применяем в GUI-потоке (tkinter не потокобезопасен)
+            # применяем в GUI-потоке (tkinter не потокобезопасен); чужое
+            # поколение (пользователь уже кликал/выбирал заново) — отброс
             try:
                 while True:
-                    d = reply_detect_q.get_nowait()
-                    reply_dst_var.set(d)
-                    reply_save_langs()
+                    gen, d = reply_detect_q.get_nowait()
+                    if gen != reply_detect_gen[0]:
+                        log_debug(f"пкм: устаревший детект ({gen}) отброшен")
+                        continue
+                    reply_set_dst(d)
                     log_debug(f"пкм: детект языка готов, dst={d}")
             except queue.Empty:
                 pass
@@ -6337,11 +6405,15 @@ def run_gui():
         tree.column("text", width=330, anchor="w")
         tree.pack(fill="both", expand=True, padx=8, pady=8)
 
-        for i, rec in enumerate(alert_log):
+        # снапшот на момент открытия: alert_log живёт дальше (maxlen=200),
+        # новые срабатывания выталкивают старые — по живой очереди индексы
+        # съехали бы и двойной клик вёл бы в чужую запись
+        snapshot = list(alert_log)
+        for i, rec in enumerate(snapshot):
             tree.insert("", "end", iid=str(i), values=(
                 rec["at"], rec["channel"], rec["text"][:120]))
 
-        if not alert_log:
+        if not snapshot:
             ttk.Label(win, text=tr("alerts_log_empty"),
                       foreground="#777777").pack(anchor="w", padx=8)
 
@@ -6349,7 +6421,7 @@ def run_gui():
             sel = tree.selection()
             if not sel:
                 return
-            rec = alert_log[int(sel[0])]
+            rec = snapshot[int(sel[0])]
             if rec["client"] < len(clients_ui):
                 switch_client(rec["client"])
                 switch_tab(rec["client"], rec["channel"])

@@ -51,7 +51,7 @@ except Exception:                     # pystray не обязателен — б
     HAVE_TRAY = False
 
 APP_TITLE = "Wurm Chat — переводчик"
-APP_VERSION = "1.7.8.2"
+APP_VERSION = "1.7.8.3"
 # В exe (PyInstaller) __file__ живёт во временной папке распаковки — пути к
 # конфигу и debug-логу берём рядом с исполняемым файлом.
 APP_DIR = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
@@ -235,15 +235,24 @@ def download_update(dest, timeout=240, expected_size=None):
         curl = _find_curl()
         if curl:
             cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            out = subprocess.run(
-                [curl, "-sS", "-f", "-L", "--retry", "2",
-                 "--max-time", str(timeout), "-A",
-                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-                 "-o", dest, LATEST_ZIP_URL],
-                capture_output=True, creationflags=cf, timeout=timeout + 15)
-            if out.returncode != 0:
+            # ретрай нужен в т.ч. для момента, когда релиз на GitHub уже
+            # создан, а ассет ещё догружается — тогда URL отдаёт 404
+            for attempt in range(3):
+                out = subprocess.run(
+                    [curl, "-sS", "-f", "-L", "--retry", "2",
+                     "--max-time", str(timeout), "-A",
+                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+                     "-o", dest, LATEST_ZIP_URL],
+                    capture_output=True, creationflags=cf, timeout=timeout + 15)
+                if out.returncode == 0:
+                    break
                 log_debug(f"автообновление: curl вернул {out.returncode}: "
                           f"{out.stderr.decode('utf-8', 'replace')[:200]}")
+                # 22 = HTTP-ошибка (404/503 на старте релиза) — ждём и штатно
+                # пробуем ещё раз; иные коды (сеть/DNS) тоже стоят одного повтора
+                if attempt < 2:
+                    time.sleep(5)
+            else:
                 return False
         else:                       # крайний случай — без curl, через urllib
             import urllib.request

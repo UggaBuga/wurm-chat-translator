@@ -46,6 +46,8 @@
 
 ## Что нового
 
+**[v1.7.8.3](../../releases/tag/v1.7.8.3)** — автоматическое обновление стало терпеливее: если скачивание обновления споткнулось (например, релиз на сервере появился, а файл ещё догружается), программа сама подождёт и повторит попытку несколько раз, не показывая ошибку.
+
 **[v1.7.8.2](../../releases/tag/v1.7.8.2)** — исправлено три бага из глубокой проверки качества. Сигнальные уведомления больше не пропадают: антиспам окон уведомлений больше нет вовсе — каждое уведомление показывается, сигнальные всегда доходят. При перезаписи лога (восстановление из бэкапа, ротация) в чат больше не валится вся старая история как «свежая» и сигналы по старым строкам не пересрабатывают. Редкий внутренний перезапуск наблюдателя логов больше не теряет сообщения, попавшие в секундный провал.
 
 **[v1.7.8.1](../../releases/tag/v1.7.8.1)** — исправлено срабатывание сигналов: при открытом окне «Сигналы» прыжок к срабатыванию больше не уводит на несуществующую строку; устранена редкая гонка, из-за которой «Ответить» мог определить язык не того сообщения; всплывающие уведомления Windows больше не вываливаются пачкой при потоке событий — идут не чаще, чем раз в несколько секунд. Наблюдатель логов стал надёжнее замечать перезапись файла (включая перезапись тем же размером) и не дублирует строки при этом.
@@ -192,6 +194,8 @@ Tradutor de chats para o jogo **Wurm Online**. Acompanha os logs de texto do jog
 - Proteção integrada contra travamento das threads (auto-reinício do observador), log de depuração
 
 ## Novidades
+
+**[v1.7.8.3](../../releases/tag/v1.7.8.3)** — a atualização automática ficou mais paciente: se o download da atualização tropeçar (por exemplo, o release já existe no servidor, mas o arquivo ainda está sendo enviado), o programa espera e tenta de novo algumas vezes sozinho, sem mostrar erro.
 
 **[v1.7.8.2](../../releases/tag/v1.7.8.2)** — corrigidos três bugs de uma auditoria profunda de qualidade. As notificações de sinal não desaparecem mais: o antispam de notificações foi removido de vez — cada notificação é exibida e os sinais sempre chegam. Quando o log é reescrito (restauração de backup, rotação), o chat não é mais inundado com todo o histórico antigo como se fosse «novo», e os sinais não disparam de novo em linhas antigas. Uma rara reinicialização interna do observador de logs não perde mais as mensagens que caíram na breve falha.
 

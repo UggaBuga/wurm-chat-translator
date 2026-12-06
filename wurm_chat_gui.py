@@ -51,7 +51,7 @@ except Exception:                     # pystray не обязателен — б
     HAVE_TRAY = False
 
 APP_TITLE = "Wurm Chat — переводчик"
-APP_VERSION = "1.7.8.2"
+APP_VERSION = "1.7.8.1"
 # В exe (PyInstaller) __file__ живёт во временной папке распаковки — пути к
 # конфигу и debug-логу берём рядом с исполняемым файлом.
 APP_DIR = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
@@ -919,8 +919,18 @@ def play_sound(sound_path=None):
         log_debug(f"play_sound: {exc}")
 
 
+_TOAST_MIN_INTERVAL = 4.0   # антиспам тостов: чаще раза в N секунд не показываем
+_toast_last_at = [0.0]
+
+
 def show_notification(title, message):
-    # без антиспама: каждое уведомление показывается, сигнальные не теряются
+    # антиспам: всплеск чата (активный Trade/CA Help с 🔔) не должен плодить
+    # десятки процессов PowerShell и заваливать центр уведомлений
+    now = time.monotonic()
+    if now - _toast_last_at[0] < _TOAST_MIN_INTERVAL:
+        log_debug("тост пропущен (антиспам)")
+        return
+    _toast_last_at[0] = now
     title = xml.sax.saxutils.escape(title)
     message = xml.sax.saxutils.escape(message)
     system = platform.system()
@@ -1254,7 +1264,7 @@ class LogWatcher(threading.Thread):
     """
 
     def __init__(self, logs_dir, out_queue, stop_event, client_idx=0,
-                 start_at_end=True, resume=None):
+                 start_at_end=True):
         super().__init__(daemon=True)
         self.logs_dir = logs_dir
         self.out = out_queue
@@ -1265,25 +1275,6 @@ class LogWatcher(threading.Thread):
         self.pending = {}          # путь -> незавершённый хвост строки
         self.mtimes = {}           # путь -> mtime последнего прочтения
         self.tails = {}            # путь -> хвост файла (детект same-size rewrite)
-        self.seen = {}             # путь -> set(hash) отданных строк (дедупликация)
-        self.rescan = {}           # путь -> флаг: чтение = перечитывание после ротации
-        self.start_hashes = {}     # путь -> set(hash) строк, существовавших на старте
-        if resume:
-            # перезапуск умершего наблюдателя (supervise): продолжаем с того
-            # же смещения — сообщения, записанные в провал, не теряются
-            self.offsets = dict(resume.get("offsets") or {})
-            self.pending = dict(resume.get("pending") or {})
-            self.mtimes = dict(resume.get("mtimes") or {})
-            self.tails = dict(resume.get("tails") or {})
-            self.seen = {p: set(s) for p, s in
-                         (resume.get("seen") or {}).items()}
-            self.rescan = dict(resume.get("rescan") or {})
-            self.start_hashes = {p: set(s) for p, s in
-                                 (resume.get("start_hashes") or {}).items()}
-            self.started_at = resume.get("started_at") or datetime.datetime.now()
-            self.start_offsets = dict(resume.get("start_offsets")
-                                      or self.offsets)
-            return
         # Файлы, существовавшие при запуске, пропускаем до конца (старая
         # история не нужна). Файлы, появившиеся позже (новая переписка ЛС,
         # лог нового месяца), читаются с самого начала.
@@ -1292,7 +1283,6 @@ class LogWatcher(threading.Thread):
                 for path in self.current_paths(prefix, is_pm):
                     try:
                         self.offsets[path] = os.path.getsize(path)
-                        self.start_hashes[path] = self._hash_existing(path)
                     except OSError:
                         pass
         # Граница «прошлого» для кнопки «Порыться в прошлом»: снимок
@@ -1300,16 +1290,6 @@ class LogWatcher(threading.Thread):
         # снимка, — «прошлое»; позже появившиеся файлы сюда не входят.
         self.started_at = datetime.datetime.now()
         self.start_offsets = dict(self.offsets)
-
-    def _hash_existing(self, path):
-        """Хэши уже существовавших строк файла (верхние 100 тыс.) — щит
-        от «воскрешения» истории при перечитывании файла после ротации."""
-        try:
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
-                lines = [ln.strip() for ln in f.read().split("\n")]
-        except OSError:
-            return set()
-        return {hash(ln) for ln in lines[-100000:] if ln}
 
     def current_paths(self, prefix, is_pm):
         """Файлы канала: PM__<Имя>.<YYYY-MM>.txt или <канал>.<YYYY-MM>.txt."""
@@ -1353,7 +1333,6 @@ class LogWatcher(threading.Thread):
                 if st.st_size < self.offsets[path]:
                     self.offsets[path] = 0   # файл перезаписан
                     self.pending[path] = ""
-                    self.rescan[path] = True
                 elif (st.st_size == self.offsets[path]
                         and self.mtimes.get(path) is not None
                         and self.mtimes.get(path) != st.st_mtime_ns):
@@ -1372,7 +1351,6 @@ class LogWatcher(threading.Thread):
                                   f"перезаписан тем же размером — перечитываю")
                         self.offsets[path] = 0
                         self.pending[path] = ""
-                        self.rescan[path] = True
                 if (self.mtimes.get(path) == st.st_mtime_ns
                         and st.st_size == self.offsets[path]):
                     continue                # файл не менялся — не открываем
@@ -1406,23 +1384,9 @@ class LogWatcher(threading.Thread):
                 # многострочные сообщения (продолжения без метки времени)
                 # собираем обратно в одно сообщение, а не роняем хвосты
                 batch = [ln.strip() for ln in complete if ln.strip()]
-                # перечитывание после ротации: строки, которые уже были
-                # показаны (за сессию) или существовали до старта, не
-                # «воскресают» в чате и не пересрабатывают сигналы
-                guard = None
-                if self.rescan.pop(path, False):
-                    seen = self.seen.setdefault(path, set())
-                    guard = seen | self.start_hashes.get(path, frozenset())
                 for msg in reassemble_lines(batch):
-                    if not parse_chat_line(msg):
-                        continue
-                    if guard is not None and hash(msg) in guard:
-                        continue
-                    s = self.seen.setdefault(path, set())
-                    s.add(hash(msg))
-                    if len(s) > 50000:   # сессия длинная — ансамбль сбрасываем
-                        s.clear()
-                    self.out.put(("line", self.client_idx, name, msg))
+                    if parse_chat_line(msg):
+                        self.out.put(("line", self.client_idx, name, msg))
 
 
 # --------------------------------------------------------------------------- #
@@ -5313,19 +5277,8 @@ def run_gui():
             if w is None or w.is_alive() or i >= len(clients):
                 continue
             log_debug(f"надзор: наблюдатель клиента {i} умер — перезапуск")
-            # продолжаем с известных смещений умершего потока: сообщения,
-            # записанные в провал между смертью и перезапуском, не теряются
             nw = LogWatcher(clients[i]["path"], state["raw"], stop_event,
-                            client_idx=i,
-                            resume={"offsets": w.offsets,
-                                    "pending": w.pending,
-                                    "mtimes": w.mtimes,
-                                    "tails": w.tails,
-                                    "seen": w.seen,
-                                    "rescan": w.rescan,
-                                    "start_hashes": w.start_hashes,
-                                    "started_at": getattr(w, "started_at", None),
-                                    "start_offsets": getattr(w, "start_offsets", None)})
+                            client_idx=i, start_at_end=True)
             nw.start()
             state["watchers"][i] = nw
             status_var.set(tr("watcher_restarted"))

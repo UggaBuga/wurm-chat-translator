@@ -4,8 +4,3 @@ build/
 dist/
 curlbin/
 *.log
-dist_onedir/
-dist_onefile/
-build/
-*.spec
-repro_qa_diff_*.txt

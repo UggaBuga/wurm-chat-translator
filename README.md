@@ -46,6 +46,8 @@
 
 ## Что нового
 
+**v1.7.8.1.1** — уведомления показываются всегда: ограничение «не чаще одного уведомления в несколько секунд» убрано, каждое уведомление (в том числе сигнальное) доходит до вас независимо от активности чата.
+
 **[v1.7.8.1](../../releases/tag/v1.7.8.1)** — исправлено срабатывание сигналов: при открытом окне «Сигналы» прыжок к срабатыванию больше не уводит на несуществующую строку; устранена редкая гонка, из-за которой «Ответить» мог определить язык не того сообщения; всплывающие уведомления Windows больше не вываливаются пачкой при потоке событий — идут не чаще, чем раз в несколько секунд. Наблюдатель логов стал надёжнее замечать перезапись файла (включая перезапись тем же размером) и не дублирует строки при этом.
 
 **[v1.7.8.0](../../releases/tag/v1.7.8.0)** — вы по-прежнему скачиваете один exe, но теперь это по-настоящему просто. При первом запуске программа сама, в фоне и не заметно для вас, переезжает в папочную раскладку (папка `WurmChatTranslator` с exe и служебными файлами) и дальше работает уже из неё. Что это даёт: при каждом запуске больше нет распаковки во временную папку — антивирус перестаёт «съедать» программу при старте после обновления (исчезает ошибка «Failed to load Python DLL»), а сам запуск стал заметно быстрее. Обновления по-прежнему проходят сами: новая версия качается, заменяется и перезапускается, конфиги и словарь не трогаются; если что-то пошло не так — возврат прежней версии и спокойная плашка с объяснением. Переезжать сами никуда не нужно: достаточно обновиться до этой версии, как обычно. ПКМ «Ответить» по сообщению теперь есть во всех каналах — и в тех, где перевод выключен: язык ответа определяется языком самого сообщения (штатным детектом переводчика, в фоне — окно не замирает), текст ответа вы вводите на языке клиента, как и раньше. Заодно исправлено: «Ответить» корректно работает по раскопанным строкам «прошлого»; «Очистить всё» убирает и «прошлое»; «20s» в русских сообщениях снова превращается в «20 серебра»; повреждённый файл настроек больше не мешает запуску.
@@ -190,6 +192,8 @@ Tradutor de chats para o jogo **Wurm Online**. Acompanha os logs de texto do jog
 - Proteção integrada contra travamento das threads (auto-reinício do observador), log de depuração
 
 ## Novidades
+
+**v1.7.8.1.1** — as notificações são sempre exibidas: o limite de «no máximo uma notificação a cada poucos segundos» foi removido; cada notificação (incluindo as de sinal) chega até você, não importa a atividade do canal.
 
 **[v1.7.8.1](../../releases/tag/v1.7.8.1)** — corrigido o disparo dos sinais: com a janela «Sinais» aberta, o salto para o disparo não leva mais a uma linha inexistente; eliminada uma rara condição de corrida por causa da qual «Responder» podia detectar o idioma da mensagem errada; as notificações do Windows não caem mais em massa durante um fluxo de eventos — aparecem no máximo uma vez a cada poucos segundos. O observador de logs ficou mais confiável ao notar a reescrita do arquivo (incluindo a reescrita com o mesmo tamanho) e não duplica as linhas nesse caso.
 

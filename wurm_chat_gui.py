@@ -51,7 +51,7 @@ except Exception:                     # pystray не обязателен — б
     HAVE_TRAY = False
 
 APP_TITLE = "Wurm Chat — переводчик"
-APP_VERSION = "1.7.8.1"
+APP_VERSION = "1.7.8.1.1"
 # В exe (PyInstaller) __file__ живёт во временной папке распаковки — пути к
 # конфигу и debug-логу берём рядом с исполняемым файлом.
 APP_DIR = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
@@ -919,18 +919,8 @@ def play_sound(sound_path=None):
         log_debug(f"play_sound: {exc}")
 
 
-_TOAST_MIN_INTERVAL = 4.0   # антиспам тостов: чаще раза в N секунд не показываем
-_toast_last_at = [0.0]
-
-
 def show_notification(title, message):
-    # антиспам: всплеск чата (активный Trade/CA Help с 🔔) не должен плодить
-    # десятки процессов PowerShell и заваливать центр уведомлений
-    now = time.monotonic()
-    if now - _toast_last_at[0] < _TOAST_MIN_INTERVAL:
-        log_debug("тост пропущен (антиспам)")
-        return
-    _toast_last_at[0] = now
+    # без антиспама: каждое уведомление показывается, сигнальные не теряются
     title = xml.sax.saxutils.escape(title)
     message = xml.sax.saxutils.escape(message)
     system = platform.system()

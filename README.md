@@ -46,6 +46,8 @@
 
 ## Что нового
 
+**v1.7.8.1.2** — исправлено «самоперезапускание» программы: после обновления до папочной раскладки приложение могло циклически скачивать установщик и перезапускать само себя; теперь переезд происходит один раз и только когда действительно нужен. Обновление стало надёжнее: при скачивании повторяет попытку (помогает, когда файл релиза на GitHub ещё догружается), не даёт запуститься двум установщикам одновременно, а после аварии подчищает недоустановленные файлы. Старые сообщения больше не «воскресают» в чате при перезаписи логов игрой, а если наблюдатель логов перезапустится, сообщения, появившиеся в этот провал, не потеряются.
+
 **v1.7.8.1.1** — уведомления показываются всегда: ограничение «не чаще одного уведомления в несколько секунд» убрано, каждое уведомление (в том числе сигнальное) доходит до вас независимо от активности чата.
 
 **[v1.7.8.1](../../releases/tag/v1.7.8.1)** — исправлено срабатывание сигналов: при открытом окне «Сигналы» прыжок к срабатыванию больше не уводит на несуществующую строку; устранена редкая гонка, из-за которой «Ответить» мог определить язык не того сообщения; всплывающие уведомления Windows больше не вываливаются пачкой при потоке событий — идут не чаще, чем раз в несколько секунд. Наблюдатель логов стал надёжнее замечать перезапись файла (включая перезапись тем же размером) и не дублирует строки при этом.
@@ -192,6 +194,8 @@ Tradutor de chats para o jogo **Wurm Online**. Acompanha os logs de texto do jog
 - Proteção integrada contra travamento das threads (auto-reinício do observador), log de depuração
 
 ## Novidades
+
+**v1.7.8.1.2** — corrigido o «reinício sozinho» do programa: após a atualização para o formato de pasta, o aplicativo podia baixar o instalador e reiniciar a si mesmo em ciclo; agora a migração acontece uma única vez e só quando é realmente necessária. A atualização ficou mais confiável: repete a tentativa de download (ajuda quando o arquivo do release no GitHub ainda está sendo enviado), impede que dois instaladores rodem ao mesmo tempo e limpa os arquivos de instalação incompletos após uma falha. Mensagens antigas não «ressuscitam» mais no chat quando o jogo reescreve os logs, e se o observador de logs for reiniciado, as mensagens que apareceram nesse intervalo não se perdem.
 
 **v1.7.8.1.1** — as notificações são sempre exibidas: o limite de «no máximo uma notificação a cada poucos segundos» foi removido; cada notificação (incluindo as de sinal) chega até você, não importa a atividade do canal.
 

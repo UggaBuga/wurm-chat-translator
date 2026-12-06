@@ -51,7 +51,7 @@ except Exception:                     # pystray не обязателен — б
     HAVE_TRAY = False
 
 APP_TITLE = "Wurm Chat — переводчик"
-APP_VERSION = "1.7.8.1.1"
+APP_VERSION = "1.7.8.1.2"
 # В exe (PyInstaller) __file__ живёт во временной папке распаковки — пути к
 # конфигу и debug-логу берём рядом с исполняемым файлом.
 APP_DIR = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
@@ -173,6 +173,20 @@ LATEST_ZIP_URL = (f"https://github.com/{GITHUB_REPO}/releases/latest/"
                   f"download/WurmChatTranslator.zip")
 
 
+def _is_onefile_bundle():
+    """Истинная onefile-сборка PyInstaller (распаковка во Temp-папку _MEIxxxx).
+    PyInstaller 6.x выставляет sys._MEIPASS и для onedir (папка _internal
+    рядом с exe), поэтому различать форматы нужно по имени папки, а не
+    по самому факту наличия _MEIPASS. Миграция onefile → onedir и любые
+    другие onefile-особенности применяются только по этому признаку."""
+    if not getattr(sys, "frozen", False):
+        return False
+    meipass = getattr(sys, "_MEIPASS", None)
+    if not meipass:
+        return False
+    return os.path.basename(meipass).lower().startswith("_mei")
+
+
 def parse_version(text):
     """'v1.1.1' / '1.1.1' -> (1, 1, 1). Нечисловое -> None."""
     m = re.search(r"(\d+(?:\.\d+)+)", text or "")
@@ -235,15 +249,24 @@ def download_update(dest, timeout=240, expected_size=None):
         curl = _find_curl()
         if curl:
             cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            out = subprocess.run(
-                [curl, "-sS", "-f", "-L", "--retry", "2",
-                 "--max-time", str(timeout), "-A",
-                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-                 "-o", dest, LATEST_ZIP_URL],
-                capture_output=True, creationflags=cf, timeout=timeout + 15)
-            if out.returncode != 0:
+            # ретрай нужен в т.ч. для момента, когда релиз на GitHub уже
+            # создан, а ассет ещё догружается — тогда URL отдаёт 404
+            for attempt in range(3):
+                out = subprocess.run(
+                    [curl, "-sS", "-f", "-L", "--retry", "2",
+                     "--max-time", str(timeout), "-A",
+                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+                     "-o", dest, LATEST_ZIP_URL],
+                    capture_output=True, creationflags=cf, timeout=timeout + 15)
+                if out.returncode == 0:
+                    break
                 log_debug(f"автообновление: curl вернул {out.returncode}: "
                           f"{out.stderr.decode('utf-8', 'replace')[:200]}")
+                # 22 = HTTP-ошибка (404/503 на старте релиза) — ждём и штатно
+                # пробуем ещё раз; иные коды (сеть/DNS) тоже стоят одного повтора
+                if attempt < 2:
+                    time.sleep(5)
+            else:
                 return False
         else:                       # крайний случай — без curl, через urllib
             import urllib.request
@@ -302,11 +325,20 @@ def build_update_script(exe, tmp, pid, newer):
     internal = os.path.join(appdir, "_internal")
     internal_bak = internal + ".bak"
     marker = exe + ".update_failed"
+    lock = exe + ".install.lock"
     # миграция — без маркера: это не «неудачное обновление», а фоновый
     # переезд; сообщать пользователю не о чем
     marker_line = "" if not newer else (
         f"  Set-Content -LiteralPath '{_ps_quote(marker)}' "
         f"-Value '{_ps_quote(newer)}' -Encoding ASCII\n")
+    # автоперезапуск после отката — ТОЛЬКО для обновления. Для миграции
+    # (newer=None) перезапуск запрещён: он превращает неудачный переезд
+    # в бесконечный цикл «onefile → миграция → сбой → откат → старт
+    # onefile» (файлы залочены / остатки .bak → помощник падает → catch
+    # возвращает старый onefile и запускает его снова). Не вышло — пусть
+    # onefile продолжит работу и попробует при СЛЕДУЮЩЕМ запуске человеком.
+    restart_line = "" if not newer else (
+        f"try {{ Start-Process '{_ps_quote(exe)}' }} catch {{}}\n")
     return f"""$ErrorActionPreference = 'Stop'
 $old = Get-Process -Id {int(pid)} -ErrorAction SilentlyContinue
 if ($old) {{ try {{ Wait-Process -Id {int(pid)} -Timeout 90 }} catch {{}} }}
@@ -378,8 +410,8 @@ try {{
   }}
   Remove-Item -LiteralPath '{_ps_quote(tmp)}' -Force -ErrorAction SilentlyContinue
   # откат — не молча: маркер (для обновления) + перезапуск прежней версии
-  {marker_line}  try {{ Start-Process '{_ps_quote(exe)}' }} catch {{}}
-}}
+  {marker_line}  {restart_line}}}
+Remove-Item -LiteralPath '{_ps_quote(lock)}' -Force -ErrorAction SilentlyContinue
 Remove-Item $PSCommandPath -Force -ErrorAction SilentlyContinue
 """
 
@@ -387,7 +419,20 @@ Remove-Item $PSCommandPath -Force -ErrorAction SilentlyContinue
 def spawn_update_helper(exe, tmp, newer):
     """Запустить отсоединённого помощника, который дождётся нашего выхода,
     распакует скачанный zip в папку программы (с резервными копиями и
-    откатом) и стартанёт новую версию. True — помощник запущен."""
+    откатом) и стартанёт новую версию. True — помощник запущен.
+    Lock-файл гарантирует: помощник в системе только один — одновременные
+    помощники обновления и миграции гоняются за одни файлы и портят
+    установку (приводит к циклу перезапусков)."""
+    lock = exe + ".install.lock"
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        try:
+            os.write(fd, str(os.getpid()).encode("ascii"))
+        finally:
+            os.close(fd)
+    except OSError:
+        log_debug("установка уже выполняется помощником — второй не запускаю")
+        return False
     try:
         script = build_update_script(exe, tmp, os.getpid(), newer)
         fd, ps1 = tempfile.mkstemp(prefix="wct_update_", suffix=".ps1")
@@ -406,6 +451,10 @@ def spawn_update_helper(exe, tmp, newer):
         return True
     except Exception as exc:
         log_debug(f"автообновление: помощник не запущен: {exc!r}")
+        try:
+            os.remove(lock)
+        except OSError:
+            pass
         return False
 
 
@@ -414,6 +463,33 @@ def spawn_migrate_helper(exe, tmp):
     неудачи (newer=None) — не вышло, продолжим работать как onefile и
     попробуем при следующем запуске."""
     return spawn_update_helper(exe, tmp, None)
+
+
+def should_self_migrate(mine_ver, latest, installing):
+    """onefile → onedir: миграция оправдана, только если мы и есть последняя
+    версия и никто другой уже не устанавливает пакет. Если на сервере есть
+    новее — отступаем: автообновление до новой версии само переведёт
+    программу в папочную раскладку, а параллельная миграция лишь устроит
+    гонку двух помощников за одни файлы."""
+    if installing:
+        return False
+    mine = parse_version(mine_ver)
+    if mine is None or latest is None:
+        return True            # версию не сравнить — мигрируем как раньше
+    return latest <= mine
+
+
+def cleanup_stale_install_artifacts(exe):
+    """Жёстко упавший помощник оставляет lock и недоустановленные zip.
+    Подчищаем только давно не тронутое: живой помощник файлы держит
+    свежими, его не трогаем."""
+    for suffix in (".install.lock", ".migrate.zip", ".update.zip"):
+        p = exe + suffix
+        try:
+            if os.path.isfile(p)                     and time.time() - os.path.getmtime(p) > 600:
+                os.remove(p)
+        except OSError:
+            pass
 
 # Корни установки Wurm Online: Steam-версия и автономный клиент с сайта
 # (у него данные лежат в домашней папке пользователя). Подпапка игрока
@@ -1254,7 +1330,7 @@ class LogWatcher(threading.Thread):
     """
 
     def __init__(self, logs_dir, out_queue, stop_event, client_idx=0,
-                 start_at_end=True):
+                 start_at_end=True, resume=None):
         super().__init__(daemon=True)
         self.logs_dir = logs_dir
         self.out = out_queue
@@ -1265,6 +1341,25 @@ class LogWatcher(threading.Thread):
         self.pending = {}          # путь -> незавершённый хвост строки
         self.mtimes = {}           # путь -> mtime последнего прочтения
         self.tails = {}            # путь -> хвост файла (детект same-size rewrite)
+        self.seen = {}             # путь -> set(hash) отданных строк (дедупликация)
+        self.rescan = {}           # путь -> флаг: чтение = перечитывание после ротации
+        self.start_hashes = {}     # путь -> set(hash) строк, существовавших на старте
+        if resume:
+            # перезапуск умершего наблюдателя (supervise): продолжаем с того
+            # же смещения — сообщения, записанные в провал, не теряются
+            self.offsets = dict(resume.get("offsets") or {})
+            self.pending = dict(resume.get("pending") or {})
+            self.mtimes = dict(resume.get("mtimes") or {})
+            self.tails = dict(resume.get("tails") or {})
+            self.seen = {p: set(s) for p, s in
+                         (resume.get("seen") or {}).items()}
+            self.rescan = dict(resume.get("rescan") or {})
+            self.start_hashes = {p: set(s) for p, s in
+                                 (resume.get("start_hashes") or {}).items()}
+            self.started_at = resume.get("started_at") or datetime.datetime.now()
+            self.start_offsets = dict(resume.get("start_offsets")
+                                      or self.offsets)
+            return
         # Файлы, существовавшие при запуске, пропускаем до конца (старая
         # история не нужна). Файлы, появившиеся позже (новая переписка ЛС,
         # лог нового месяца), читаются с самого начала.
@@ -1273,6 +1368,7 @@ class LogWatcher(threading.Thread):
                 for path in self.current_paths(prefix, is_pm):
                     try:
                         self.offsets[path] = os.path.getsize(path)
+                        self.start_hashes[path] = self._hash_existing(path)
                     except OSError:
                         pass
         # Граница «прошлого» для кнопки «Порыться в прошлом»: снимок
@@ -1280,6 +1376,16 @@ class LogWatcher(threading.Thread):
         # снимка, — «прошлое»; позже появившиеся файлы сюда не входят.
         self.started_at = datetime.datetime.now()
         self.start_offsets = dict(self.offsets)
+
+    def _hash_existing(self, path):
+        """Хэши уже существовавших строк файла (верхние 100 тыс.) — щит
+        от «воскрешения» истории при перечитывании файла после ротации."""
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                lines = [ln.strip() for ln in f.read().split("\n")]
+        except OSError:
+            return set()
+        return {hash(ln) for ln in lines[-100000:] if ln}
 
     def current_paths(self, prefix, is_pm):
         """Файлы канала: PM__<Имя>.<YYYY-MM>.txt или <канал>.<YYYY-MM>.txt."""
@@ -1323,6 +1429,7 @@ class LogWatcher(threading.Thread):
                 if st.st_size < self.offsets[path]:
                     self.offsets[path] = 0   # файл перезаписан
                     self.pending[path] = ""
+                    self.rescan[path] = True
                 elif (st.st_size == self.offsets[path]
                         and self.mtimes.get(path) is not None
                         and self.mtimes.get(path) != st.st_mtime_ns):
@@ -1341,6 +1448,7 @@ class LogWatcher(threading.Thread):
                                   f"перезаписан тем же размером — перечитываю")
                         self.offsets[path] = 0
                         self.pending[path] = ""
+                        self.rescan[path] = True
                 if (self.mtimes.get(path) == st.st_mtime_ns
                         and st.st_size == self.offsets[path]):
                     continue                # файл не менялся — не открываем
@@ -1374,9 +1482,23 @@ class LogWatcher(threading.Thread):
                 # многострочные сообщения (продолжения без метки времени)
                 # собираем обратно в одно сообщение, а не роняем хвосты
                 batch = [ln.strip() for ln in complete if ln.strip()]
+                # перечитывание после ротации: строки, которые уже были
+                # показаны (за сессию) или существовали до старта, не
+                # «воскресают» в чате и не пересрабатывают сигналы
+                guard = None
+                if self.rescan.pop(path, False):
+                    seen = self.seen.setdefault(path, set())
+                    guard = seen | self.start_hashes.get(path, frozenset())
                 for msg in reassemble_lines(batch):
-                    if parse_chat_line(msg):
-                        self.out.put(("line", self.client_idx, name, msg))
+                    if not parse_chat_line(msg):
+                        continue
+                    if guard is not None and hash(msg) in guard:
+                        continue
+                    s = self.seen.setdefault(path, set())
+                    s.add(hash(msg))
+                    if len(s) > 50000:   # сессия длинная — ансамбль сбрасываем
+                        s.clear()
+                    self.out.put(("line", self.client_idx, name, msg))
 
 
 # --------------------------------------------------------------------------- #
@@ -3880,21 +4002,49 @@ def run_gui():
     # молча продолжает работать как onefile и попробует снова при
     # следующем запуске. shutdown_for_update определён ниже — вызов через
     # root.after безопасен (выполнится после построения интерфейса).
+    # ВАЖНО: PyInstaller 6.x выставляет sys._MEIPASS и для ПАПОЧНОЙ
+    # сборки (папка _internal рядом с exe) — по одному hasattr(sys,
+    # '_MEIPASS') форматы уже не различить, и onedir попадала в миграцию
+    # на каждом старте: скачивала zip, звала помощника, перезапускала
+    # себя — бесконечный цикл. Мигрировать должна только истинная onefile
+    # (признак: распаковка во Temp-папку _MEIxxxx).
     def maybe_self_migrate():
-        if not getattr(sys, "frozen", False) or not hasattr(sys, "_MEIPASS"):
+        if not _is_onefile_bundle():
             return                      # только onefile-сборка
         def work():
+            info = latest_release_info(timeout=8)
+            latest = info[0] if info else None
+            if not should_self_migrate(APP_VERSION, latest,
+                                       bool(state.get("installing"))):
+                if (latest and parse_version(APP_VERSION)
+                        and latest > parse_version(APP_VERSION)):
+                    log_debug("миграция: на сервере новее — пропускаю, "
+                              "обновление само переведёт в папочную раскладку")
+                else:
+                    log_debug("миграция: пропускаю (установка уже идёт)")
+                return
             tmp = sys.executable + ".migrate.zip"
             ok = download_update(tmp)
             if not ok:
                 log_debug("миграция: zip не скачался — работаем как onefile")
                 return
+            if state.get("installing"):
+                # пока качали, запустилось автообновление — оно важнее
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                log_debug("миграция: отступаю — началась установка обновления")
+                return
+            state["installing"] = True
             if spawn_migrate_helper(sys.executable, tmp):
                 log_debug("миграция: помощник запущен, перезапуск "
                           "в папочной раскладке")
                 root.after(800, shutdown_for_update)
         threading.Thread(target=work, daemon=True).start()
     root.after(2000, maybe_self_migrate)
+    if getattr(sys, "frozen", False):
+        cleanup_stale_install_artifacts(sys.executable)
 
     stop_event = threading.Event()
     state = {"running": False, "watchers": [], "worker": None,
@@ -5267,8 +5417,19 @@ def run_gui():
             if w is None or w.is_alive() or i >= len(clients):
                 continue
             log_debug(f"надзор: наблюдатель клиента {i} умер — перезапуск")
+            # продолжаем с известных смещений умершего потока: сообщения,
+            # записанные в провал между смертью и перезапуском, не теряются
             nw = LogWatcher(clients[i]["path"], state["raw"], stop_event,
-                            client_idx=i, start_at_end=True)
+                            client_idx=i,
+                            resume={"offsets": w.offsets,
+                                    "pending": w.pending,
+                                    "mtimes": w.mtimes,
+                                    "tails": w.tails,
+                                    "seen": w.seen,
+                                    "rescan": w.rescan,
+                                    "start_hashes": w.start_hashes,
+                                    "started_at": getattr(w, "started_at", None),
+                                    "start_offsets": getattr(w, "start_offsets", None)})
             nw.start()
             state["watchers"][i] = nw
             status_var.set(tr("watcher_restarted"))
@@ -5535,6 +5696,10 @@ def run_gui():
         скачивания — понятный вопрос «повторить?», а не молчаливый уход
         на сайт GitHub."""
         import tkinter.messagebox as mb
+        if state.get("installing"):
+            log_debug("автообновление: установка уже запущена "
+                      "(миграция) — повторный вызов проигнорирован")
+            return
         exe = sys.executable
         tmp = exe + ".update.zip"
         newer = ".".join(str(x) for x in latest)
@@ -5577,6 +5742,7 @@ def run_gui():
             lbl.config(text=tr("update_restarting"))
             win.update_idletasks()
             log_debug("автообновление: помощник запущен, перезапуск")
+            state["installing"] = True
             # помощник уже ждёт нашего выхода
             root.after(900, shutdown_for_update)
 
@@ -6975,6 +7141,18 @@ def self_test():
     except Exception as exc:
         ok = False
         print(f"  [FAIL] автообновление: {exc}")
+    # защита от петли миграции: незамороженный запуск (исходник, самотест)
+    # не onefile; миграция не должна стартовать и в папочной сборке
+    # (PyInstaller 6.x выставляет _MEIPASS и для onedir — см.
+    # _is_onefile_bundle)
+    try:
+        good0 = (_is_onefile_bundle() is False)
+        ok &= good0
+        print(f"  [{'OK ' if good0 else 'FAIL'}] миграция: незамороженный "
+              f"запуск не считается onefile")
+    except Exception as exc:
+        ok = False
+        print(f"  [FAIL] миграция: {exc}")
     # миграция onefile → onedir: тот же помощник, но БЕЗ маркера неудачи
     # (тихий фоновый переезд: не вышло — продолжим работать как onefile)
     try:
@@ -6982,13 +7160,79 @@ def self_test():
                                  r"C:\My Apps\WCT.exe.migrate.zip", 1234, None)
         good2 = ("Expand-Archive" in s2
                  and "update_failed" not in s2
-                 and "Start-Process 'C:\\My Apps\\WCT.exe' }" in s2)
+                 # миграция НЕ перезапускает откаченный onefile: иначе
+                 # сбой переезда превращается в бесконечный цикл
+                 # «onefile → миграция → сбой → откат → старт onefile»
+                 and "Start-Process 'C:\\My Apps\\WCT.exe' }" not in s2)
         ok &= good2
         print(f"  [{'OK ' if good2 else 'FAIL'}] миграция onefile → onedir: "
               f"скрипт помощника без маркера неудачи")
     except Exception as exc:
         ok = False
         print(f"  [FAIL] миграция: {exc}")
+    # защита от гонки помощников: одновременная миграция и обновление
+    # портят друг другу файлы -> цикл перезапусков. Миграция отступает,
+    # если на сервере новее (обновление само переведёт в папочную раскладку)
+    # или установка уже идёт; lock-файл не даёт запуститься двум помощникам
+    try:
+        good3 = (not should_self_migrate("1.7.8.2", (1, 7, 8, 3), False)
+                 and should_self_migrate("1.7.8.3", (1, 7, 8, 3), False)
+                 and should_self_migrate("1.7.8.3", None, False)
+                 and not should_self_migrate("1.7.8.3", (1, 7, 8, 3), True))
+        ok &= good3
+        print(f"  [{'OK ' if good3 else 'FAIL'}] миграция: отступает при "
+              f"новой версии на сервере и при уже идущей установке")
+    except Exception as exc:
+        ok = False
+        print(f"  [FAIL] миграция (should_self_migrate): {exc}")
+    # lock-файл помощника: второй помощник не запускается
+    try:
+        import tempfile as _tf2
+        d_lock = _tf2.mkdtemp()
+        exe_l = os.path.join(d_lock, "WCT.exe")
+        open(exe_l, "w").close()
+        tmp_l = exe_l + ".update.zip"
+        open(tmp_l, "w").close()
+        spawned = []
+        real_popen = subprocess.Popen
+        subprocess.Popen = lambda *a, **k: spawned.append(1) or None
+        try:
+            first = spawn_update_helper(exe_l, tmp_l, "9.9.9")
+            second = spawn_update_helper(exe_l, tmp_l, "9.9.9")
+        finally:
+            subprocess.Popen = real_popen
+        good4 = (first is True and second is False
+                 and len(spawned) == 1
+                 and os.path.isfile(exe_l + ".install.lock"))
+        ok &= good4
+        print(f"  [{'OK ' if good4 else 'FAIL'}] автообновление: lock-файл — "
+              f"второй помощник не запущен")
+    except Exception as exc:
+        ok = False
+        print(f"  [FAIL] автообновление (lock): {exc}")
+    # убитый помощник оставляет lock и недоустановленные zip — уборка
+    # трогает только давно не менявшееся
+    try:
+        import time as _time
+        d_st = _tf2.mkdtemp()
+        exe_s = os.path.join(d_st, "WCT.exe")
+        open(exe_s, "w").close()
+        for suf in (".install.lock", ".migrate.zip", ".update.zip"):
+            open(exe_s + suf, "w").close()
+            os.utime(exe_s + suf, (_time.time() - 3600, _time.time() - 3600))
+        cleanup_stale_install_artifacts(exe_s)
+        good5 = all(not os.path.exists(exe_s + s2)
+                    for s2 in (".install.lock", ".migrate.zip", ".update.zip"))
+        # свежий lock не трогаем
+        open(exe_s + ".install.lock", "w").close()
+        cleanup_stale_install_artifacts(exe_s)
+        good5 = good5 and os.path.isfile(exe_s + ".install.lock")
+        ok &= good5
+        print(f"  [{'OK ' if good5 else 'FAIL'}] автообновление: уборка "
+              f"вислых lock/zip, свежий lock не тронут")
+    except Exception as exc:
+        ok = False
+        print(f"  [FAIL] автообновление (уборка): {exc}")
     # проверка целостности скачанного архива: открывается как zip, внутри
     # exe и _internal, сверка с размером ассета из API
     try:

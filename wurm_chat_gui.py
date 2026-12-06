@@ -51,7 +51,7 @@ except Exception:                     # pystray не обязателен — б
     HAVE_TRAY = False
 
 APP_TITLE = "Wurm Chat — переводчик"
-APP_VERSION = "1.7.8.4"
+APP_VERSION = "1.7.8.3"
 # В exe (PyInstaller) __file__ живёт во временной папке распаковки — пути к
 # конфигу и debug-логу берём рядом с исполняемым файлом.
 APP_DIR = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
@@ -311,7 +311,6 @@ def build_update_script(exe, tmp, pid, newer):
     internal = os.path.join(appdir, "_internal")
     internal_bak = internal + ".bak"
     marker = exe + ".update_failed"
-    lock = exe + ".install.lock"
     # миграция — без маркера: это не «неудачное обновление», а фоновый
     # переезд; сообщать пользователю не о чем
     marker_line = "" if not newer else (
@@ -390,7 +389,6 @@ try {{
   # откат — не молча: маркер (для обновления) + перезапуск прежней версии
   {marker_line}  try {{ Start-Process '{_ps_quote(exe)}' }} catch {{}}
 }}
-Remove-Item -LiteralPath '{_ps_quote(lock)}' -Force -ErrorAction SilentlyContinue
 Remove-Item $PSCommandPath -Force -ErrorAction SilentlyContinue
 """
 
@@ -398,20 +396,7 @@ Remove-Item $PSCommandPath -Force -ErrorAction SilentlyContinue
 def spawn_update_helper(exe, tmp, newer):
     """Запустить отсоединённого помощника, который дождётся нашего выхода,
     распакует скачанный zip в папку программы (с резервными копиями и
-    откатом) и стартанёт новую версию. True — помощник запущен.
-    Lock-файл гарантирует: помощник в системе только один — одновременные
-    помощники обновления и миграции гоняются за одни файлы и портят
-    установку (приводит к циклу перезапусков)."""
-    lock = exe + ".install.lock"
-    try:
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        try:
-            os.write(fd, str(os.getpid()).encode("ascii"))
-        finally:
-            os.close(fd)
-    except OSError:
-        log_debug("установка уже выполняется помощником — второй не запускаю")
-        return False
+    откатом) и стартанёт новую версию. True — помощник запущен."""
     try:
         script = build_update_script(exe, tmp, os.getpid(), newer)
         fd, ps1 = tempfile.mkstemp(prefix="wct_update_", suffix=".ps1")
@@ -430,10 +415,6 @@ def spawn_update_helper(exe, tmp, newer):
         return True
     except Exception as exc:
         log_debug(f"автообновление: помощник не запущен: {exc!r}")
-        try:
-            os.remove(lock)
-        except OSError:
-            pass
         return False
 
 
@@ -442,34 +423,6 @@ def spawn_migrate_helper(exe, tmp):
     неудачи (newer=None) — не вышло, продолжим работать как onefile и
     попробуем при следующем запуске."""
     return spawn_update_helper(exe, tmp, None)
-
-
-def should_self_migrate(mine_ver, latest, installing):
-    """onefile → onedir: миграция оправдана, только если мы и есть последняя
-    версия и никто другой уже не устанавливает пакет. Если на сервере есть
-    новее — отступаем: автообновление до новой версии само переведёт
-    программу в папочную раскладку, а параллельная миграция лишь устроит
-    гонку двух помощников за одни файлы."""
-    if installing:
-        return False
-    mine = parse_version(mine_ver)
-    if mine is None or latest is None:
-        return True            # версию не сравнить — мигрируем как раньше
-    return latest <= mine
-
-
-def cleanup_stale_install_artifacts(exe):
-    """Жёстко упавший помощник оставляет lock и недоустановленные zip.
-    Подчищаем только давно не тронутое: живой помощник файлы держит
-    свежими, его не трогаем."""
-    for suffix in (".install.lock", ".migrate.zip", ".update.zip"):
-        p = exe + suffix
-        try:
-            if os.path.isfile(p) \
-                    and time.time() - os.path.getmtime(p) > 600:
-                os.remove(p)
-        except OSError:
-            pass
 
 # Корни установки Wurm Online: Steam-версия и автономный клиент с сайта
 # (у него данные лежат в домашней папке пользователя). Подпапка игрока
@@ -3986,39 +3939,17 @@ def run_gui():
         if not getattr(sys, "frozen", False) or not hasattr(sys, "_MEIPASS"):
             return                      # только onefile-сборка
         def work():
-            info = latest_release_info(timeout=8)
-            latest = info[0] if info else None
-            if not should_self_migrate(APP_VERSION, latest,
-                                       bool(state.get("installing"))):
-                if (latest and parse_version(APP_VERSION)
-                        and latest > parse_version(APP_VERSION)):
-                    log_debug("миграция: на сервере новее — пропускаю, "
-                              "обновление само переведёт в папочную раскладку")
-                else:
-                    log_debug("миграция: пропускаю (установка уже идёт)")
-                return
             tmp = sys.executable + ".migrate.zip"
             ok = download_update(tmp)
             if not ok:
                 log_debug("миграция: zip не скачался — работаем как onefile")
                 return
-            if state.get("installing"):
-                # пока качали, запустилось автообновление — оно важнее
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
-                log_debug("миграция: отступаю — началась установка обновления")
-                return
-            state["installing"] = True
             if spawn_migrate_helper(sys.executable, tmp):
                 log_debug("миграция: помощник запущен, перезапуск "
                           "в папочной раскладке")
                 root.after(800, shutdown_for_update)
         threading.Thread(target=work, daemon=True).start()
     root.after(2000, maybe_self_migrate)
-    if getattr(sys, "frozen", False):
-        cleanup_stale_install_artifacts(sys.executable)
 
     stop_event = threading.Event()
     state = {"running": False, "watchers": [], "worker": None,
@@ -5670,10 +5601,6 @@ def run_gui():
         скачивания — понятный вопрос «повторить?», а не молчаливый уход
         на сайт GitHub."""
         import tkinter.messagebox as mb
-        if state.get("installing"):
-            log_debug("автообновление: установка уже запущена "
-                      "(миграция) — повторный вызов проигнорирован")
-            return
         exe = sys.executable
         tmp = exe + ".update.zip"
         newer = ".".join(str(x) for x in latest)
@@ -5716,7 +5643,6 @@ def run_gui():
             lbl.config(text=tr("update_restarting"))
             win.update_idletasks()
             log_debug("автообновление: помощник запущен, перезапуск")
-            state["installing"] = True
             # помощник уже ждёт нашего выхода
             root.after(900, shutdown_for_update)
 
@@ -7129,69 +7055,6 @@ def self_test():
     except Exception as exc:
         ok = False
         print(f"  [FAIL] миграция: {exc}")
-    # защита от гонки помощников: одновременная миграция и обновление
-    # портят друг другу файлы -> цикл перезапусков. Миграция отступает,
-    # если на сервере новее (обновление само переведёт в папочную раскладку)
-    # или установка уже идёт; lock-файл не даёт запуститься двум помощникам
-    try:
-        good3 = (not should_self_migrate("1.7.8.2", (1, 7, 8, 3), False)
-                 and should_self_migrate("1.7.8.3", (1, 7, 8, 3), False)
-                 and should_self_migrate("1.7.8.3", None, False)
-                 and not should_self_migrate("1.7.8.3", (1, 7, 8, 3), True))
-        ok &= good3
-        print(f"  [{'OK ' if good3 else 'FAIL'}] миграция: отступает при "
-              f"новой версии на сервере и при уже идущей установке")
-    except Exception as exc:
-        ok = False
-        print(f"  [FAIL] миграция (should_self_migrate): {exc}")
-    # lock-файл помощника: второй помощник не запускается
-    try:
-        import tempfile as _tf2
-        d_lock = _tf2.mkdtemp()
-        exe_l = os.path.join(d_lock, "WCT.exe")
-        open(exe_l, "w").close()
-        tmp_l = exe_l + ".update.zip"
-        open(tmp_l, "w").close()
-        spawned = []
-        real_popen = subprocess.Popen
-        subprocess.Popen = lambda *a, **k: spawned.append(1) or None
-        try:
-            first = spawn_update_helper(exe_l, tmp_l, "9.9.9")
-            second = spawn_update_helper(exe_l, tmp_l, "9.9.9")
-        finally:
-            subprocess.Popen = real_popen
-        good4 = (first is True and second is False
-                 and len(spawned) == 1
-                 and os.path.isfile(exe_l + ".install.lock"))
-        ok &= good4
-        print(f"  [{'OK ' if good4 else 'FAIL'}] автообновление: lock-файл — "
-              f"второй помощник не запущен")
-    except Exception as exc:
-        ok = False
-        print(f"  [FAIL] автообновление (lock): {exc}")
-    # убитый помощник оставляет lock и недоустановленные zip — уборка
-    # трогает только давно не менявшееся
-    try:
-        import time as _time
-        d_st = _tf2.mkdtemp()
-        exe_s = os.path.join(d_st, "WCT.exe")
-        open(exe_s, "w").close()
-        for suf in (".install.lock", ".migrate.zip", ".update.zip"):
-            open(exe_s + suf, "w").close()
-            os.utime(exe_s + suf, (_time.time() - 3600, _time.time() - 3600))
-        cleanup_stale_install_artifacts(exe_s)
-        good5 = all(not os.path.exists(exe_s + s2)
-                    for s2 in (".install.lock", ".migrate.zip", ".update.zip"))
-        # свежий lock не трогаем
-        open(exe_s + ".install.lock", "w").close()
-        cleanup_stale_install_artifacts(exe_s)
-        good5 = good5 and os.path.isfile(exe_s + ".install.lock")
-        ok &= good5
-        print(f"  [{'OK ' if good5 else 'FAIL'}] автообновление: уборка "
-              f"вислых lock/zip, свежий lock не тронут")
-    except Exception as exc:
-        ok = False
-        print(f"  [FAIL] автообновление (уборка): {exc}")
     # проверка целостности скачанного архива: открывается как zip, внутри
     # exe и _internal, сверка с размером ассета из API
     try:

@@ -46,6 +46,8 @@
 
 ## Что нового
 
+**[v1.7.8.4](../../releases/tag/v1.7.8.4)** — исправлен цикл перезапусков после автообновления со старой однофайловой версии: миграция в папочную раскладку и обновление до новой версии могли запуститься одновременно и мешать друг другу, из-за чего программа перезапускалась снова и снова. Теперь они не пересекаются: если на сервере есть новая версия, миграция отступает (обновление само переведёт программу в папочную раскладку), а помощник установки в системе всегда один — второй не запустится, даже если прежний помощник перезапустил старую версию. Заодно: программа сама убирает оставленные после сбоев недокачанные архивы обновлений.
+
 **[v1.7.8.3](../../releases/tag/v1.7.8.3)** — автоматическое обновление стало терпеливее: если скачивание обновления споткнулось (например, релиз на сервере появился, а файл ещё догружается), программа сама подождёт и повторит попытку несколько раз, не показывая ошибку.
 
 **[v1.7.8.2](../../releases/tag/v1.7.8.2)** — исправлено три бага из глубокой проверки качества. Сигнальные уведомления больше не пропадают: антиспам окон уведомлений больше нет вовсе — каждое уведомление показывается, сигнальные всегда доходят. При перезаписи лога (восстановление из бэкапа, ротация) в чат больше не валится вся старая история как «свежая» и сигналы по старым строкам не пересрабатывают. Редкий внутренний перезапуск наблюдателя логов больше не теряет сообщения, попавшие в секундный провал.
@@ -194,6 +196,8 @@ Tradutor de chats para o jogo **Wurm Online**. Acompanha os logs de texto do jog
 - Proteção integrada contra travamento das threads (auto-reinício do observador), log de depuração
 
 ## Novidades
+
+**[v1.7.8.4](../../releases/tag/v1.7.8.4)** — corrigido o ciclo de reinícios após a atualização automática a partir da antiga versão de arquivo único: a migração para o formato de pasta e a atualização para a nova versão podiam começar ao mesmo tempo e atrapalhar uma à outra, fazendo o programa reiniciar sem parar. Agora elas não se cruzam: se há uma versão nova no servidor, a migração cede (a atualização em si leva o programa ao formato de pasta), e o assistente de instalação é sempre único no sistema — um segundo não inicia, mesmo que o assistente anterior tenha reiniciado a versão antiga. De brinde: o programa limpa sozinho os arquivos de atualização incompletos deixados após falhas.
 
 **[v1.7.8.3](../../releases/tag/v1.7.8.3)** — a atualização automática ficou mais paciente: se o download da atualização tropeçar (por exemplo, o release já existe no servidor, mas o arquivo ainda está sendo enviado), o programa espera e tenta de novo algumas vezes sozinho, sem mostrar erro.
 

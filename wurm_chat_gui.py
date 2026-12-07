@@ -466,17 +466,20 @@ def spawn_migrate_helper(exe, tmp):
 
 
 def should_self_migrate(mine_ver, latest, installing):
-    """onefile → onedir: миграция оправдана, только если мы и есть последняя
-    версия и никто другой уже не устанавливает пакет. Если на сервере есть
+    """onefile → onedir: миграция оправдана, только если на сервере та же
+    самая версия и никто другой уже не устанавливает пакет. Если на сервере
     новее — отступаем: автообновление до новой версии само переведёт
     программу в папочную раскладку, а параллельная миграция лишь устроит
-    гонку двух помощников за одни файлы."""
+    гонку двух помощников за одни файлы. Если на сервере СТАРШЕ, чем у нас,
+    (локальная новее публикуемой, бывает после отката релиза) — тоже
+    отступаем: миграция качает пакет LATEST-релиза, и это был бы откат
+    на старую сборку с уже исправленными багами."""
     if installing:
         return False
     mine = parse_version(mine_ver)
     if mine is None or latest is None:
         return True            # версию не сравнить — мигрируем как раньше
-    return latest <= mine
+    return latest == mine
 
 
 def cleanup_stale_install_artifacts(exe):
@@ -1378,14 +1381,18 @@ class LogWatcher(threading.Thread):
         self.start_offsets = dict(self.offsets)
 
     def _hash_existing(self, path):
-        """Хэши уже существовавших строк файла (верхние 100 тыс.) — щит
-        от «воскрешения» истории при перечитывании файла после ротации."""
+        """Хэши уже существовавших на старте СОБРАННЫХ сообщений файла
+        (последние ~100 тыс. строк) — щит от «воскрешения» истории при
+        перечитывании файла после ротации. Хэшируем именно сообщения
+        (reassemble_lines), как и сверяет guard в цикле выдачи: хэши
+        сырых строк не совпали бы с хэшами многострочных сообщений."""
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 lines = [ln.strip() for ln in f.read().split("\n")]
         except OSError:
             return set()
-        return {hash(ln) for ln in lines[-100000:] if ln}
+        batch = [ln for ln in lines[-100000:] if ln]
+        return {hash(msg) for msg in reassemble_lines(batch) if msg}
 
     def current_paths(self, prefix, is_pm):
         """Файлы канала: PM__<Имя>.<YYYY-MM>.txt или <канал>.<YYYY-MM>.txt."""
@@ -4036,11 +4043,21 @@ def run_gui():
                     pass
                 log_debug("миграция: отступаю — началась установка обновления")
                 return
-            state["installing"] = True
             if spawn_migrate_helper(sys.executable, tmp):
+                # флаг — только после успешного запуска помощника: иначе,
+                # если spawn вернул False (чужой свежий lock), флаг застрянет
+                # и download_and_restart будет молча отклонять обновления
+                # до конца сессии
+                state["installing"] = True
                 log_debug("миграция: помощник запущен, перезапуск "
                           "в папочной раскладке")
                 root.after(800, shutdown_for_update)
+            else:
+                # помощник не запустился — недокачанный zip не оставляем
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
         threading.Thread(target=work, daemon=True).start()
     root.after(2000, maybe_self_migrate)
     if getattr(sys, "frozen", False):
@@ -7178,7 +7195,12 @@ def self_test():
         good3 = (not should_self_migrate("1.7.8.2", (1, 7, 8, 3), False)
                  and should_self_migrate("1.7.8.3", (1, 7, 8, 3), False)
                  and should_self_migrate("1.7.8.3", None, False)
-                 and not should_self_migrate("1.7.8.3", (1, 7, 8, 3), True))
+                 and not should_self_migrate("1.7.8.3", (1, 7, 8, 3), True)
+                 # локальная новее публикуемой (откат релиза): миграция
+                 # качает пакет LATEST-релиза — это был бы откат на старую
+                 # сборку, отступаем
+                 and not should_self_migrate("1.7.8.1.2", (1, 7, 8, 1), False)
+                 and should_self_migrate("1.7.8.1", (1, 7, 8, 1), False))
         ok &= good3
         print(f"  [{'OK ' if good3 else 'FAIL'}] миграция: отступает при "
               f"новой версии на сервере и при уже идущей установке")

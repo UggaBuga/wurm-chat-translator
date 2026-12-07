@@ -1,12 +1,38 @@
 {
   "clients": [
-    {"name": "Игрок (Steam)", "path": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Wurm Online\\gamedata\\players\\<Игрок>\\logs"}
+    {
+      "name": "Игрок (Steam)",
+      "path": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Wurm Online\\gamedata\\players\\<Игрок>\\logs"
+    }
   ],
   "translate": true,
-  "sound": false,
-  "notify": false,
   "on_top": false,
   "show_original": false,
   "sound_file": "",
-  "target_lang": "ru"
+  "sound": false,
+  "channel_sounds": {},
+  "target_lang": "ru",
+  "reply_src": "",
+  "reply_dst": "en",
+  "no_translate_channels": [
+    "Russian GL"
+  ],
+  "translate_currency": true,
+  "auto_copy_reply": true,
+  "sound_channels": [],
+  "notify_channels": [],
+  "auto_update": true,
+  "gap_lines": true,
+  "alerts": [
+    {
+      "channels": [
+        "Event"
+      ],
+      "pattern": "complete the location details",
+      "note": "обнаружен центр поселения с сундучком, иди ищи и копай",
+      "enabled": true,
+      "sound": true,
+      "notify": true
+    }
+  ]
 }

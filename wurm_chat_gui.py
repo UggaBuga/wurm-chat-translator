@@ -342,6 +342,11 @@ def build_update_script(exe, tmp, pid, newer):
     return f"""$ErrorActionPreference = 'Stop'
 $old = Get-Process -Id {int(pid)} -ErrorAction SilentlyContinue
 if ($old) {{ try {{ Wait-Process -Id {int(pid)} -Timeout 90 }} catch {{}} }}
+# пульс lock-файла, пока живём: установка дольше 10 минут (антивирус
+# сканирует 25 МБ zip) без пульса выглядела бы «вислой» — следующий запуск
+# приложения снёс бы lock и запустил второго помощника (гонка за файлы).
+# Финал скрипта удаляет lock -> джоб сам доигрывает и завершается.
+$hb = Start-Job -ScriptBlock {{ param($p) while (Test-Path -LiteralPath $p) {{ try {{ (Get-Item -LiteralPath $p).LastWriteTime = Get-Date }} catch {{}}; Start-Sleep -Seconds 30 }} }} -ArgumentList '{_ps_quote(lock)}'
 Start-Sleep -Milliseconds 800
 try {{
   if (-not (Test-Path -LiteralPath '{_ps_quote(tmp)}')) {{
@@ -774,6 +779,15 @@ def google_gtx_translate_ex(text, dst="ru", src=None, timeout=GTX_TIMEOUT):
         if exc.code == 429:
             GTX_LAST_ERROR = "429"   # Google ограничил частоту — надо подождать
         return None, None
+    except RuntimeError as exc:
+        # curl-путь HTTP-статусы не различает: страница 429 от Google — это
+        # HTML-заглушка («Error 429…»), по ней тоже считаем отказ по частоте,
+        # иначе выключатель 429 недостижим на основном бэкенде (классический
+        # curl из exe всегда идёт сюда, а не в ветку HTTPError)
+        msg = str(exc)
+        if "заглушка" in msg or "429" in msg:
+            GTX_LAST_ERROR = "429"
+        return None, None
     except Exception:
         return None, None
 
@@ -894,6 +908,15 @@ def translate_preserving_names(text, dst="ru"):
 # Разбор строк лога
 # --------------------------------------------------------------------------- #
 
+def _read_head_bytes(path, nbytes):
+    """Первые nbytes файла как текст. Для «порыться в прошлом»: граница
+    старта фиксировалась в БАЙТАХ (getsize/tell) — читаем ровно байты.
+    Символьное чтение f.read(boundary) в не-ASCII логах (кириллица = 2
+    байта/символ) захватывало строки, написанные уже ПОСЛЕ старта слежения."""
+    with open(path, "rb") as f:
+        return f.read(nbytes).decode("utf-8", "replace")
+
+
 def parse_chat_line(line):
     """'[19:13:45] <Uggabuga> text' -> (время, имя, текст).
 
@@ -904,7 +927,11 @@ def parse_chat_line(line):
     if m:
         return m.group(1), m.group(2), m.group(3)
     m = RE_COLON.match(line)
-    if m:
+    # двоеточный формат реален только для имён игроков; системные строки
+    # вида «WARNING: server restart…» / «NOTICE: …» не должны получать
+    # фиктивное «имя» (иначе рисуются как реплика и доступен ПКМ-ответ).
+    # Имя без единой строчной латинской буквы — не имя, а системный заголовок.
+    if m and re.search(r"[a-z]", m.group(2)):
         return m.group(1), m.group(2), m.group(3)
     m = RE_SYS.match(line)
     if m:
@@ -1384,14 +1411,18 @@ class LogWatcher(threading.Thread):
         """Хэши уже существовавших на старте СОБРАННЫХ сообщений файла
         (последние ~100 тыс. строк) — щит от «воскрешения» истории при
         перечитывании файла после ротации. Хэшируем именно сообщения
-        (reassemble_lines), как и сверяет guard в цикле выдачи: хэши
-        сырых строк не совпали бы с хэшами многострочных сообщений."""
+        (reassemble_lines), как и сверяет guard в цикле выдачи. Читаем
+        построчно в deque(maxlen=100000): на логе в десятки МБ целиком
+        f.read() давал пик 3× размера файла в RAM и фриз GUI на старте."""
+        from collections import deque
+        tail = deque(maxlen=100000)
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
-                lines = [ln.strip() for ln in f.read().split("\n")]
+                for ln in f:
+                    tail.append(ln.strip())
         except OSError:
             return set()
-        batch = [ln for ln in lines[-100000:] if ln]
+        batch = [ln for ln in tail if ln]
         return {hash(msg) for msg in reassemble_lines(batch) if msg}
 
     def current_paths(self, prefix, is_pm):
@@ -1532,6 +1563,14 @@ TRADE_PREFIXES = {
 # префикс может быть в любом регистре («wts», «Wtb»).
 RE_TRADE_PREFIX = re.compile(r"^(?:\(([A-Za-z]{2,10})\)\s*)?(WTS|WTB|WTT|PC)\b[:\s-]*",
                              re.IGNORECASE)
+# Признаки торговли в теле сообщения — для конверсии валюты вне канала Trade
+# («@Name price 20s each», «delivery cost 1s» и т.п.). Без контекста «brb 5s»
+# превращалось в «brb 5 серебра» — ложное срабатывание вне торговли.
+RE_PRICE_HINT = re.compile(
+    r"(?i)(?:\b(?:wts|wtb|wtt|pc|price|prices|cost|sell|selling|buy|buying|"
+    r"offer|offering|deliver|delivery|cod|each)\b"
+    r"|(?:продам|куплю|цена|цены|прайс)"   # русские торговые маркеры
+    r"|@\w)")
 # Торговые префиксы не прячем в glossary_protect до перевода: translate_trade_body
 # должен видеть их в тексте, иначе сообщение уйдёт в обычный перевод целиком
 # (с токеном на месте префикса RE_TRADE_PREFIX уже не совпадёт).
@@ -1993,7 +2032,15 @@ def preview_translation(body, target_lang, use_currency=True):
     trade_prefixed = bool(RE_TRADE_PREFIX.match(body))
     if target_lang == "ru" and re.search(r"[А-Яа-яЁё]", body) \
             and not trade_prefixed:
-        return body, "ru"            # уже на языке перевода — как в чате
+        # уже на языке перевода — как в чате, но валюта оформляется
+        # словами и здесь («20s» -> «20 серебра»), иначе предпросмотр
+        # показывал не то, что увидит пользователь в чате
+        body_t, cur_amounts = currency_protect(body)
+        translated = currency_restore(
+            body_t, cur_amounts,
+            target_lang if (use_currency and bool(RE_PRICE_HINT.search(body)))
+            else None)
+        return translated, "ru"
     body_t, cur_amounts = currency_protect(body)
     body_t, gl_terms = glossary_protect(body_t, target_lang)
     if trade_prefixed:
@@ -2274,20 +2321,28 @@ class TranslateWorker(threading.Thread):
         # национальные чаты («Russian GL») лежат в этом списке по умолчанию
         keep_as_is = channel in (opts.get("no_translate_channels") or [])
         use_currency = bool(opts.get("translate_currency", True))
+        # конверсия «20s» → «20 серебра» — только в торговом контексте
+        # (Trade/PM или явные признаки торговли), иначе ложные срабатывания
+        # вроде «brb 5s» → «brb 5 серебра». Токены валюты прячутся по-прежнему
+        # всегда — от сбоев машинного перевода это страхует в любом канале.
+        trade_ctx = channel in ("Trade", "PM") \
+            or bool(RE_TRADE_PREFIX.match(body)) \
+            or bool(RE_PRICE_HINT.search(body))
         if self.enabled and body and not keep_as_is:
             trade_prefixed = channel == "Trade" and bool(RE_TRADE_PREFIX.match(body))
             if (self.target_lang == "ru" and re.search(r"[А-Яа-яЁё]", body)
                     and not trade_prefixed):
                 # уже на русском — перевод не нужен, но валюта оформляется
                 # словами и здесь: «20s» -> «20 серебра» (при выкл. опции
-                # токены возвращаются как есть)
+                # или вне торговли токены возвращаются как есть)
                 body_t, cur_amounts = currency_protect(body)
                 translated = currency_restore(
                     body_t, cur_amounts,
-                    self.target_lang if use_currency else None)
+                    self.target_lang if (use_currency and trade_ctx)
+                    else None)
                 src_lang = "ru"
-            elif body in self.cache:
-                translated, src_lang = self.cache[body]   # в кэше — уже финальный вид
+            elif (body, trade_ctx) in self.cache:
+                translated, src_lang = self.cache[(body, trade_ctx)]   # в кэше — уже финальный вид
             else:
                 pause = TRANSLATE_INTERVAL - (time.monotonic() - self._last_req)
                 if pause > 0:
@@ -2312,9 +2367,10 @@ class TranslateWorker(threading.Thread):
                         translated = glossary_fix(translated, "ru")
                     translated = currency_restore(
                         translated, cur_amounts,
-                        self.target_lang if use_currency else None)
+                        self.target_lang if (use_currency and trade_ctx)
+                        else None)
                     translated = glossary_restore(translated, gl_terms)
-                    self.cache[body] = (translated, src_lang)
+                    self.cache[(body, trade_ctx)] = (translated, src_lang)
                     if len(self.cache) > TRANSLATE_CACHE_MAX:
                         self.cache.pop(next(iter(self.cache)))
         elif keep_as_is:
@@ -2585,6 +2641,7 @@ I18N = {
         "no_clients_hint": "Клиенты не заданы. Нажмите «Клиенты…» и добавьте "
                            "папку логов …\\players\\<Игрок>\\logs",
         "status_stopped": "Остановлено",
+        "status_error": "Ошибка: {msg}",
         "status_add_client": "Добавьте хотя бы одного клиента: кнопка «Клиенты…»",
         "status_bad_path": "Папка логов недоступна: {path} — проверьте в «Клиенты…»",
         "status_watching": "Слежу за {n} клиентом(-ами): {names}. {mode}",
@@ -2785,6 +2842,7 @@ I18N = {
         "no_clients_hint": "No clients set. Click “Clients…” and add a logs "
                            "folder …\\players\\<Player>\\logs",
         "status_stopped": "Stopped",
+        "status_error": "Error: {msg}",
         "status_add_client": "Add at least one client: the “Clients…” button",
         "status_bad_path": "Logs folder unavailable: {path} — check in “Clients…”",
         "status_watching": "Watching {n} client(s): {names}. {mode}",
@@ -2986,6 +3044,7 @@ I18N = {
         "no_clients_hint": "Sem clientes. Clique em «Clientes…» e adicione a "
                            "pasta de logs …\\players\\<Jogador>\\logs",
         "status_stopped": "Parado",
+        "status_error": "Erro: {msg}",
         "status_add_client": "Adicione pelo menos um cliente: botão «Clientes…»",
         "status_bad_path": "Pasta de logs indisponível: {path} — verifique em "
                            "«Clientes…»",
@@ -3193,6 +3252,7 @@ I18N = {
                            "und fügen Sie einen Log-Ordner hinzu: "
                            "…\\players\\<Spieler>\\logs",
         "status_stopped": "Gestoppt",
+        "status_error": "Fehler: {msg}",
         "status_add_client": "Mindestens einen Client hinzufügen: Schaltfläche "
                              "„Clients…”",
         "status_bad_path": "Log-Ordner nicht verfügbar: {path} — prüfen unter "
@@ -3401,6 +3461,7 @@ I18N = {
         "no_clients_hint": "Sin clientes. Pulse «Clientes…» y añada la carpeta "
                            "de logs …\\players\\<Jugador>\\logs",
         "status_stopped": "Detenido",
+        "status_error": "Error: {msg}",
         "status_add_client": "Añada al menos un cliente: botón «Clientes…»",
         "status_bad_path": "Carpeta de logs no disponible: {path} — compruébela "
                            "en «Clientes…»",
@@ -3607,6 +3668,7 @@ I18N = {
         "no_clients_hint": "Aucun client défini. Cliquez sur « Clients… » et "
                            "ajoutez le dossier de logs …\\players\\<Joueur>\\logs",
         "status_stopped": "Arrêté",
+        "status_error": "Erreur : {msg}",
         "status_add_client": "Ajoutez au moins un client : bouton « Clients… »",
         "status_bad_path": "Dossier de logs indisponible : {path} — vérifiez "
                            "dans « Clients… »",
@@ -3808,6 +3870,7 @@ I18N = {
         "no_clients_hint": "尚未设置客户端。点击「客户端…」添加日志文件夹 "
                            "…\\players\\<玩家>\\logs",
         "status_stopped": "已停止",
+        "status_error": "错误：{msg}",
         "status_add_client": "请至少添加一个客户端：「客户端…」按钮",
         "status_bad_path": "日志文件夹不可用：{path} — 请在「客户端…」中检查",
         "status_watching": "正在监视 {n} 个客户端：{names}。{mode}",
@@ -5099,9 +5162,7 @@ def run_gui():
                 continue            # файла не было на момент запуска
             try:
                 boundary = min(boundary, os.path.getsize(path))
-                with open(path, "r", encoding="utf-8",
-                          errors="replace") as f:
-                    data = f.read(boundary)
+                data = _read_head_bytes(path, boundary)
             except OSError:
                 continue
             batch = [ln.strip() for ln in data.splitlines() if ln.strip()]
@@ -5378,6 +5439,7 @@ def run_gui():
                 return True
 
     def start():
+        nonlocal stop_event
         collect_cfg()
         clients = cfg.get("clients") or []
         if not clients:
@@ -5388,7 +5450,13 @@ def run_gui():
         if bad is not None:
             status_var.set(tr("status_bad_path", path=bad.get("path")))
             return
-        stop_event.clear()
+        # НОВОЕ событие, а не clear() старого: stop() не джойнит потоки, и
+        # старое поколение, проснувшееся в stop.wait() уже ПОСЛЕ clear(),
+        # видело бы «не установлено» и жило бы вечно на осиротевших очередях
+        # (утечка по каждой паре стоп/старт, например при правке клиентов).
+        # Со свежим событием старое поколение гарантированно умирает на
+        # своём (уже установленном) флаге.
+        stop_event = threading.Event()
         state["raw"] = queue.Queue()
         state["done"] = queue.Queue()
         # по наблюдателю на каждую копию игры — все пишут в общую очередь,
@@ -5512,7 +5580,7 @@ def run_gui():
             while True:
                 item = state["done"].get_nowait()
                 if item[0] == "error":
-                    status_var.set(f"Ошибка: {item[1]}")
+                    status_var.set(tr("status_error", msg=item[1]))
                     continue
                 if item[0] == "past_done":
                     _, token, ci2, ch2, t, name, body, translated, \
@@ -5793,6 +5861,11 @@ def run_gui():
             cfg["auto_copy_reply"] = bool(copy_var.get())
             cfg["auto_update"] = bool(upd_var.get())
             save_config(cfg)
+            # закэшированные сообщения помнят прежнее состояние опции
+            # («20 серебра» после её выключения) — кэш сбрасываем
+            worker = state.get("worker")
+            if worker is not None:
+                worker.cache.clear()
 
         def apply_gap():
             cfg["gap_lines"] = bool(gap_var.get())
@@ -6272,8 +6345,19 @@ def run_gui():
                 except tk.TclError:
                     pass
 
+        def _dd_alive():
+            # bind_all живёт дольше окна: каждое открытие диалога вешает
+            # глобальные биндинги заново, снять старые нельзя (add="+") —
+            # после закрытия диалога обработчик должен быть безопасной заглушкой
+            try:
+                return bool(win.winfo_exists())
+            except tk.TclError:
+                return False
+
         def _dd_global_click(event):
             """Клик мимо списка — закрыть его (клик дальше отрабатывает)."""
+            if not _dd_alive():
+                return
             lb = cell_dd.get("lb")
             if lb is None:
                 return
@@ -6287,6 +6371,8 @@ def run_gui():
             close_dropdown()
 
         def _dd_global_escape(_e):
+            if not _dd_alive():
+                return
             close_dropdown()
 
         def _dd_pick(event):
@@ -6674,6 +6760,9 @@ def run_gui():
         уже сохранены в конфиг."""
         log_debug("перезапуск GUI (смена языка)")
         stop_event.set()
+        # память «слежение было запущено пользователем»: после пересоздания
+        # окна не стартуем сами, если пользователь его останавливал
+        _RESTART_REQUESTED["running"] = bool(state.get("running"))
         try:
             if tray_icon[0] is not None:
                 tray_icon[0].stop()
@@ -6686,7 +6775,11 @@ def run_gui():
     clients_var.set(clients_summary())
     rebuild_clients_area()          # построить вкладки по списку клиентов
     root.after(100, poll)
-    root.after(300, start)          # слежение запускается сразу при старте
+    # слежение стартует само при обычном запуске; при пересоздании окна
+    # (смена языка) — только если оно работало до перезапуска
+    # (None = первый запуск, True/False = поставлено restart_gui)
+    if _RESTART_REQUESTED.pop("running", None) is not False:
+        root.after(300, start)
     root.after(5000, check_updates_silent)   # проверка обновлений — в фоне
     root.mainloop()
 
@@ -6948,6 +7041,12 @@ def self_test():
     ok &= good
     print(f"  [{'OK ' if good else 'FAIL'}] steam-пользователь: {persona!r}; "
           f"логи: {auto}")
+    # весь блок словаря — на временной копии файла (самотест не создаёт и не
+    # пишет файл рядом с exe)
+    import tempfile as _tf
+    _orig_g = GLOSSARY_FILE
+    globals()["GLOSSARY_FILE"] = os.path.join(
+        _tf.mkdtemp(prefix="wct_selftest_g_"), "wurm_glossary.json")
     try:
         entries = glossary_entries()
         created = os.path.isfile(GLOSSARY_FILE)
@@ -6974,16 +7073,18 @@ def self_test():
         print(f"  [{'OK ' if good else 'FAIL'}] словарь en: {got!r}")
         # сортированный кэш живёт по mtime: внешняя правка файла подхватывается
         _raw = glossary_raw_items()
-        glossary_save_items(_raw + [{"en": "zzzcacheprobe", "ru": "тесткэша"}])
+        glossary_save_items(_raw + [{"en": "zzzcacheprobe",
+                                     "ru": "тесткэша"}])
         _seen = [e[0] for e in _glossary_sorted_entries()]
         good = "zzzcacheprobe" in _seen
-        glossary_save_items(_raw)          # возвращаем словарь как был
         ok &= good
         print(f"  [{'OK ' if good else 'FAIL'}] словарь: кэш инвалидируется "
               f"по mtime файла")
     except Exception as exc:
+        globals()["GLOSSARY_FILE"] = _orig_g
         ok = False
         print(f"  [FAIL] словарь: {exc}")
+    globals()["GLOSSARY_FILE"] = _orig_g
     # валюта: защита токенами и восстановление словами на целевом языке
     try:
         cases = [
@@ -7134,6 +7235,11 @@ def self_test():
         s = build_update_script(r"C:\My Apps\WCT.exe",
                                 r"C:\My Apps\WCT.exe.update.zip", 1234, "9.9.9")
         good = ("Wait-Process -Id 1234" in s
+                # пульс lock-файла: установка дольше 600 с иначе похожа на
+                # «вислый» lock, и следующий запуск приложения запустил бы
+                # второго помощника (гонка за одни файлы)
+                and "Start-Job" in s
+                and "LastWriteTime = Get-Date" in s
                 and "Move-Item -LiteralPath 'C:\\My Apps\\WCT.exe' "
                     "-Destination 'C:\\My Apps\\WCT.exe.bak'" in s
                 and "'C:\\My Apps\\_internal' -Destination "

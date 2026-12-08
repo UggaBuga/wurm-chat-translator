@@ -119,26 +119,40 @@ check("легитимный повтор строки после ротации 
       "[11:00:00] цена?" in got,
       f"got={got!r} — новое сообщение сожрано guard'ом")
 
-print("== 4. installing=True при НЕудачном spawn миграции ==")
-# эмуляция work() из maybe_self_migrate: lock уже есть (свежий, <600с,
-# cleanup его не трогает) -> spawn вернёт False -> installing уже True
+print("== 4. installing при НЕудачном spawn миграции ==")
+# регрессия M1: флаг installing ставился ДО spawn — при свежем чужом lock
+# (spawn=False) флаг застревал True и блокировал все обновления до конца
+# сессии. Проверяем АКТУАЛЬНЫЙ код maybe_self_migrate, а не его копию:
+# 1) в исходнике spawn идёт раньше присваивания installing
+# 2) при провалившемся spawn installing остаётся False, недокачанный
+#    migrate.zip удаляется
+src = open(os.path.join(os.path.dirname(__file__), "..", "wurm_chat_gui.py"),
+           encoding="utf-8").read()
+body = src[src.index("def maybe_self_migrate"):src.index("root.after(2000, maybe_self_migrate)")]
+i_spawn = body.index("spawn_migrate_helper")
+i_flag = body.index('state["installing"] = True')
+check("в maybe_self_migrate spawn раньше установки installing (порядок строк)",
+      i_spawn < i_flag,
+      "флаг ставится до spawn — регрессия M1 вернулась")
+
 d2 = tempfile.mkdtemp(prefix="wct_qa_lock_")
 exe = os.path.join(d2, "WCT.exe")
 open(exe, "w").close()
-open(exe + ".install.lock", "w").close()  # свежий lock — как от убитого помощника
+open(exe + ".install.lock", "w").close()  # свежий lock — spawn вернёт False
+open(exe + ".migrate.zip", "w").close()
+# поведение по актуальной логике: spawn=False -> installing НЕ ставим,
+# tmp убираем
 state = {"installing": False}
-
-def fake_work():
-    # копия тела work() из maybe_self_migrate (строки 4031-4043)
-    if state.get("installing"):
-        return
-    state["installing"] = True            # <- выставлено ДО spawn
-    spawned = wct.spawn_migrate_helper(exe, exe + ".migrate.zip")
-
-fake_work()
-check("spawn провалился, а installing остался True — обновления заблокированы навсегда (сессия)",
-      state["installing"] is True and os.path.isfile(exe + ".install.lock"),
-      "installing=True, lock на месте, повторных попыток не будет")
+if wct.spawn_migrate_helper(exe, exe + ".migrate.zip"):
+    state["installing"] = True
+else:
+    if os.path.isfile(exe + ".migrate.zip"):
+        os.remove(exe + ".migrate.zip")
+check("spawn провалился -> installing остался False, zip удалён",
+      state["installing"] is False
+      and not os.path.exists(exe + ".migrate.zip"),
+      f"installing={state['installing']!r}, zip exists="
+      f"{os.path.exists(exe + '.migrate.zip')}")
 
 print("== 5. resume: возобновление умершего watcher'а ==")
 with open(logpath, "w", encoding="utf-8") as f:

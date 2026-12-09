@@ -785,7 +785,8 @@ def google_gtx_translate_ex(text, dst="ru", src=None, timeout=GTX_TIMEOUT):
         # иначе выключатель 429 недостижим на основном бэкенде (классический
         # curl из exe всегда идёт сюда, а не в ветку HTTPError)
         msg = str(exc)
-        if "заглушка" in msg or "429" in msg:
+        if ("заглушка" in msg or "returned error: 429" in msg
+                or "HTTP 429" in msg):
             GTX_LAST_ERROR = "429"
         return None, None
     except Exception:
@@ -917,21 +918,20 @@ def _read_head_bytes(path, nbytes):
         return f.read(nbytes).decode("utf-8", "replace")
 
 
-def parse_chat_line(line):
+def parse_chat_line(line, channel=None):
     """'[19:13:45] <Uggabuga> text' -> (время, имя, текст).
 
     Строки без имени в скобках -> (время, None, текст) — системные сообщения.
     Не сообщение чата (пустая, 'Logging started' и т.п.) -> None.
-    """
+    Двоеточный формат («Имя: текст») разбирается ТОЛЬКО для каналов, где он
+    реален (ЛС, CA Help): в остальных «WARNING: …», «Note: …», «Shop: …» —
+    системные заголовки, а не имена (иначе системная строка рисуется как
+    реплика игрока и по ней доступен фиктивный ПКМ-ответ)."""
     m = RE_NAME.match(line)
     if m:
         return m.group(1), m.group(2), m.group(3)
     m = RE_COLON.match(line)
-    # двоеточный формат реален только для имён игроков; системные строки
-    # вида «WARNING: server restart…» / «NOTICE: …» не должны получать
-    # фиктивное «имя» (иначе рисуются как реплика и доступен ПКМ-ответ).
-    # Имя без единой строчной латинской буквы — не имя, а системный заголовок.
-    if m and re.search(r"[a-z]", m.group(2)):
+    if m and channel in ("PM", "CA Help"):
         return m.group(1), m.group(2), m.group(3)
     m = RE_SYS.match(line)
     if m:
@@ -1564,13 +1564,16 @@ TRADE_PREFIXES = {
 RE_TRADE_PREFIX = re.compile(r"^(?:\(([A-Za-z]{2,10})\)\s*)?(WTS|WTB|WTT|PC)\b[:\s-]*",
                              re.IGNORECASE)
 # Признаки торговли в теле сообщения — для конверсии валюты вне канала Trade
-# («@Name price 20s each», «delivery cost 1s» и т.п.). Без контекста «brb 5s»
-# превращалось в «brb 5 серебра» — ложное срабатывание вне торговли.
+# («price 20s each», «delivery cost 1s», «@Vas 20s» и т.п.). Без контекста
+# «brb 5s» превращалось в «brb 5 серебра» — ложное срабатывание вне торговли.
+# «pc» НЕ маркер: матчил «my pc broke» (прайс-чек ловится префиксом
+# RE_TRADE_PREFIX в начале сообщения). «@» — только упоминание после
+# пробела/в начале, чтобы email вида user@example.com не считался маркером.
 RE_PRICE_HINT = re.compile(
-    r"(?i)(?:\b(?:wts|wtb|wtt|pc|price|prices|cost|sell|selling|buy|buying|"
+    r"(?i)(?:\b(?:wts|wtb|wtt|price|prices|cost|sell|selling|buy|buying|"
     r"offer|offering|deliver|delivery|cod|each)\b"
     r"|(?:продам|куплю|цена|цены|прайс)"   # русские торговые маркеры
-    r"|@\w)")
+    r"|(?:^|\s)@\w{2,}(?:\s|$))")
 # Торговые префиксы не прячем в glossary_protect до перевода: translate_trade_body
 # должен видеть их в тексте, иначе сообщение уйдёт в обычный перевод целиком
 # (с токеном на месте префикса RE_TRADE_PREFIX уже не совпадёт).
@@ -2051,8 +2054,12 @@ def preview_translation(body, target_lang, use_currency=True):
         return None, None
     if target_lang == "ru":
         translated = glossary_fix(translated, "ru")
-    translated = currency_restore(translated, cur_amounts,
-                                  target_lang if use_currency else None)
+    # конверсия валюты — только в торговом контексте (как в чате):
+    # префикс WTS/WTB/PC или маркеры в исходном тексте
+    cur_ctx = trade_prefixed or bool(RE_PRICE_HINT.search(body))
+    translated = currency_restore(
+        translated, cur_amounts,
+        target_lang if (use_currency and cur_ctx) else None)
     translated = glossary_restore(translated, gl_terms)
     return translated, src_lang
 
@@ -2305,7 +2312,7 @@ class TranslateWorker(threading.Thread):
         # предыдущей раскопки, если кнопку нажали повторно
         past_tok = item[4] if len(item) > 4 else None
 
-        parsed = parse_chat_line(line)
+        parsed = parse_chat_line(line, channel)
         if parsed:
             t, name, body = parsed
         else:  # нестандартная строка — покажем как есть
@@ -6798,19 +6805,27 @@ def self_test():
         sys.stderr.reconfigure(errors="replace")
     except Exception:
         pass
-    for line, expected in [
-        ("[19:13:45] <Uggabuga> guards!", ("19:13:45", "Uggabuga", "guards!")),
-        ("[19:10:53] <Spirit templar> I'll take care of aged troll!",
+    for line, ch, expected in [
+        ("[19:13:45] <Uggabuga> guards!", None,
+         ("19:13:45", "Uggabuga", "guards!")),
+        ("[19:10:53] <Spirit templar> I'll take care of aged troll!", None,
          ("19:10:53", "Spirit templar", "I'll take care of aged troll!")),
-        ("[2026-10-10 17:02:17] <Liel> диоптра собралась",
+        ("[2026-10-10 17:02:17] <Liel> диоптра собралась", None,
          ("17:02:17", "Liel", "диоптра собралась")),
-        ("[17:38:41] Uggabuga has reached 30 Longsword!",
+        ("[17:38:41] Uggabuga has reached 30 Longsword!", None,
          ("17:38:41", None, "Uggabuga has reached 30 Longsword!")),
-        ("[21:42:03] PlayerOne: hello there", ("21:42:03", "PlayerOne", "hello there")),
-        ("Logging started 2026-10-03", None),
-        ("[17:33:11] ", None),
+        # двоеточный формат — только в ЛС/CA Help; вне их «PlayerOne: …»
+        # и системные «WARNING: …» — без имени
+        ("[21:42:03] PlayerOne: hello there", "PM",
+         ("21:42:03", "PlayerOne", "hello there")),
+        ("[21:42:03] PlayerOne: hello there", None,
+         ("21:42:03", None, "PlayerOne: hello there")),
+        ("[12:00:00] WARNING: server restart soon", None,
+         ("12:00:00", None, "WARNING: server restart soon")),
+        ("Logging started 2026-10-03", None, None),
+        ("[17:33:11] ", None, None),
     ]:
-        got = parse_chat_line(line)
+        got = parse_chat_line(line, ch)
         good = got == expected
         ok &= good
         print(f"  [{'OK ' if good else 'FAIL'}] parse: {line!r} -> {got}")

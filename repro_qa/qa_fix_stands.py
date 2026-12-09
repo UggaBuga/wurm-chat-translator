@@ -77,12 +77,22 @@ finally:
     m.GTX_FAILS = 0
 
 # ---------- S3: двоеточные системные строки ----------
+# двоеточный формат разбирается как «имя» ТОЛЬКО в ЛС/CA Help
 r = m.parse_chat_line("[12:00:00] WARNING: server restart in 5 minutes")
-check("S3: «WARNING: …» — системное сообщение (имя None)",
+check("S3: «WARNING: …» вне ЛС — системное (имя None)",
       r is not None and r[1] is None, f"got={r!r}")
-r = m.parse_chat_line("[12:00:00] Vasya: привет всем")
-check("S3: «Vasya: …» — реплика игрока с именем",
+r = m.parse_chat_line("[12:00:00] Note: you are hungry")
+check("S3: «Note: …» — системное (имя None)",
+      r is not None and r[1] is None, f"got={r!r}")
+r = m.parse_chat_line("[12:00:00] Shop: sold for 5s")
+check("S3: «Shop: …» — системное (имя None)",
+      r is not None and r[1] is None, f"got={r!r}")
+r = m.parse_chat_line("[12:00:00] Vasya: привет всем", channel="PM")
+check("S3: «Vasya: …» в ЛС — реплика игрока с именем",
       r is not None and r[1] == "Vasya", f"got={r!r}")
+r = m.parse_chat_line("[12:00:00] Вася: привет всем", channel="PM")
+check("S3: кириллическое «Вася: …» в ЛС — имя сохраняется",
+      r is not None and r[1] == "Вася", f"got={r!r}")
 
 # ---------- S4: _hash_existing держит хвост ----------
 tmp = tempfile.mkdtemp(prefix="wct_s4_")
@@ -110,11 +120,17 @@ m.translate_preserving_names = lambda text, dst="ru": (f"перевёл:{text}",
 raw.put(("line", 0, "Freedom", "[12:00:01] <Bob> brb 5s"))
 raw.put(("line", 0, "Freedom", "[12:00:02] <Bob> @Vas price 20s"))
 raw.put(("line", 0, "Local", "[12:00:03] <Ann> продам меч 2g"))
-w._process_one(); w._process_one(); w._process_one()
-g = [done.get_nowait() for _ in range(3)]
+raw.put(("line", 0, "Freedom", "[12:00:04] <Bob> my pc broke 5s ago"))
+raw.put(("line", 0, "Freedom",
+         "[12:00:05] <Bob> mail user@example.com 5s"))
+w._process_one(); w._process_one(); w._process_one(); w._process_one()
+w._process_one()
+g = [done.get_nowait() for _ in range(5)]
 brb = next(x for x in g if "brb" in x[5])
 price = next(x for x in g if "price" in x[5])
 prod = next(x for x in g if "продам" in x[5])
+pc = next(x for x in g if "my pc" in x[5])
+mail = next(x for x in g if "mail user" in x[5])
 check("S5: «brb 5s» вне торговли НЕ конвертируется",
       brb[6] is not None and "серебра" not in brb[6], f"translated={brb[6]!r}")
 check("S5: «@Vas price 20s» конвертируется (маркер price)",
@@ -123,6 +139,11 @@ check("S5: «@Vas price 20s» конвертируется (маркер price)"
 check("S5: русское «продам … 2g» конвертируется (маркер продам)",
       prod[6] is not None and "2 золота" in prod[6],
       f"translated={prod[6]!r}")
+check("S5: «my pc broke 5s ago» НЕ конвертируется (pc — не маркер)",
+      pc[6] is not None and "серебра" not in pc[6], f"translated={pc[6]!r}")
+check("S5: email в тексте НЕ считается торговым маркером",
+      mail[6] is not None and "серебра" not in mail[6],
+      f"translated={mail[6]!r}")
 
 pv, _ = m.preview_translation("продам редкий меч 20s", "ru")
 check("S6: preview для уже-русского оформляет валюту как чат",

@@ -46,6 +46,8 @@
 
 ## Что нового
 
+**v1.7.9.0** — автоматическая установка обновлений полностью убрана. Программа по-прежнему сообщает о новой версии при запуске и по кнопке «Проверить обновления», но лишь предлагает открыть страницу релиза в браузере. Она ничего не скачивает сама, не заменяет свои файлы, не закрывается и не перезапускается. Галочка автоматической установки удалена; «Не напоминать об этом обновлении» сохраняется между запусками. Для обновления скачайте новый пакет и замените файлы программы: настройки и словарь в пакет не входят и останутся на месте. Также включены последние исправления чтения логов, перевода и стабильности из независимого ревью.
+
 **v1.7.8.2** — исправлено «самоперезапускание» программы: после обновления до папочной раскладки приложение могло циклически скачивать установщик и перезапускать само себя; теперь переезд происходит один раз и только когда действительно нужен (и при совпадении версий — без неожиданного отката на старую сборку). Обновление стало надёжнее: при скачивании повторяет попытку (помогает, когда файл релиза на GitHub ещё догружается), не даёт запуститься двум установщикам одновременно, а после аварии подчищает недоустановленные файлы и не блокирует дальнейшие обновления. Старые сообщения больше не «воскресают» в чате при перезаписи логов игрой (включая многострочные), а если наблюдатель логов перезапустится, сообщения, появившиеся в этот провал, не потеряются.
 
 **v1.7.8.1.2** — то же самое, но не публиковалась (внутренняя сборка).
@@ -196,6 +198,8 @@ Tradutor de chats para o jogo **Wurm Online**. Acompanha os logs de texto do jog
 - Proteção integrada contra travamento das threads (auto-reinício do observador), log de depuração
 
 ## Novidades
+
+**v1.7.9.0** — a instalação automática de atualizações foi totalmente removida. O programa ainda avisa sobre uma nova versão ao iniciar e pelo botão «Verificar atualizações», mas apenas oferece abrir a página do release no navegador. Ele não baixa nada sozinho, não substitui arquivos, não fecha e não reinicia. A opção de instalação automática foi removida; «Não lembrar sobre esta atualização» é salvo entre execuções. Para atualizar, baixe o novo pacote e substitua os arquivos do programa: configurações e glossário não fazem parte do pacote e permanecem no lugar. Também estão incluídas as últimas correções de leitura dos logs, tradução e estabilidade da revisão independente.
 
 **v1.7.8.2** — corrigido o «reinício sozinho» do programa: após a atualização para o formato de pasta, o aplicativo podia baixar o instalador e reiniciar a si mesmo em ciclo; agora a migração acontece uma única vez e só quando é realmente necessária (e com versões iguais — sem rebaixamento inesperado para uma compilação antiga). A atualização ficou mais confiável: repete a tentativa de download (ajuda quando o arquivo do release no GitHub ainda está sendo enviado), impede que dois instaladores rodem ao mesmo tempo e, após uma falha, limpa os arquivos incompletos sem bloquear as próximas atualizações. Mensagens antigas não «ressuscitam» mais no chat quando o jogo reescreve os logs (incluindo mensagens de várias linhas), e se o observador de logs for reiniciado, as mensagens que apareceram nesse intervalo não se perdem.
 

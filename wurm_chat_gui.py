@@ -51,7 +51,7 @@ except Exception:                     # pystray не обязателен — б
     HAVE_TRAY = False
 
 APP_TITLE = "Wurm Chat — переводчик"
-APP_VERSION = "1.7.8.2"
+APP_VERSION = "1.7.9.0"
 # В exe (PyInstaller) __file__ живёт во временной папке распаковки — пути к
 # конфигу и debug-логу берём рядом с исполняемым файлом.
 APP_DIR = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
@@ -162,29 +162,11 @@ def _excepthook(exc_type, exc, tb):
 
 sys.excepthook = _excepthook
 
-# Репозиторий проекта — для проверки обновлений
+# Репозиторий проекта — только для проверки версии и ссылки на релиз.
+# Приложение никогда само не скачивает обновление, не заменяет файлы и не
+# перезапускается: пользователь сам решает, открывать ли страницу загрузки.
 GITHUB_REPO = "UggaBuga/wurm-chat-translator"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
-# Сборка с версии 1.7.8.0 — «папка» (onedir): exe + _internal рядом, никакой
-# распаковки во Temp при каждом старте (антивирус больше не ест DLL из _MEI).
-# Релиз распространяется zip-архивом; рядом с релизом остаётся одиночный exe
-# только ради миграции пользователей со старых версий.
-LATEST_ZIP_URL = (f"https://github.com/{GITHUB_REPO}/releases/latest/"
-                  f"download/WurmChatTranslator.zip")
-
-
-def _is_onefile_bundle():
-    """Истинная onefile-сборка PyInstaller (распаковка во Temp-папку _MEIxxxx).
-    PyInstaller 6.x выставляет sys._MEIPASS и для onedir (папка _internal
-    рядом с exe), поэтому различать форматы нужно по имени папки, а не
-    по самому факту наличия _MEIPASS. Миграция onefile → onedir и любые
-    другие onefile-особенности применяются только по этому признаку."""
-    if not getattr(sys, "frozen", False):
-        return False
-    meipass = getattr(sys, "_MEIPASS", None)
-    if not meipass:
-        return False
-    return os.path.basename(meipass).lower().startswith("_mei")
 
 
 def parse_version(text):
@@ -193,311 +175,16 @@ def parse_version(text):
     return tuple(int(p) for p in m.group(1).split(".")) if m else None
 
 
-def latest_release_info(timeout=8):
-    """(версия, размер zip-ассета) последнего релиза или None (сеть/ошибка).
-    Размер нужен, чтобы отсечь обрезанное скачивание."""
+def check_latest_release(timeout=8):
+    """Версия последнего релиза на GitHub или None (сеть/ошибка)."""
     try:
         url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
         data = json.loads(_http_get(url, timeout=timeout))
-        ver = parse_version(data.get("tag_name") or data.get("name"))
-        size = None
-        for a in data.get("assets") or []:
-            if a.get("name") == "WurmChatTranslator.zip":
-                size = a.get("size")
-                break
-        return ver, size
+        return parse_version(data.get("tag_name") or data.get("name"))
     except Exception as exc:
         log_debug(f"проверка обновлений: не удалось: {exc!r}")
         return None
 
-
-def check_latest_release(timeout=8):
-    """Версия последнего релиза на GitHub или None (сеть/ошибка)."""
-    info = latest_release_info(timeout=timeout)
-    return info[0] if info else None
-
-
-def _zip_is_valid_update(path, expected_size=None):
-    """Скачанный архив похож на целый пакет обновления: есть на диске,
-    открывается как zip, (если известен) совпадает с размером ассета,
-    внутри — exe и папка _internal (сборка «папка», onedir)."""
-    try:
-        if not os.path.isfile(path):
-            return False
-        size = os.path.getsize(path)
-        if size < 1_000_000:
-            return False
-        if expected_size and size != expected_size:
-            return False
-        import zipfile
-        with zipfile.ZipFile(path) as z:
-            names = z.namelist()
-            if "WurmChatTranslator.exe" not in names:
-                return False
-            if not any(n.startswith("_internal/") for n in names):
-                return False
-            bad = z.testzip()          # None — все записи читаются
-            return bad is None
-    except Exception:
-        return False
-
-
-def download_update(dest, timeout=240, expected_size=None):
-    """Скачать zip последнего релиза в dest. True — архив целый и похож
-    на пакет обновления (onedir: exe + _internal)."""
-    try:
-        curl = _find_curl()
-        if curl:
-            cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            # ретрай нужен в т.ч. для момента, когда релиз на GitHub уже
-            # создан, а ассет ещё догружается — тогда URL отдаёт 404
-            for attempt in range(3):
-                out = subprocess.run(
-                    [curl, "-sS", "-f", "-L", "--retry", "2",
-                     "--max-time", str(timeout), "-A",
-                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-                     "-o", dest, LATEST_ZIP_URL],
-                    capture_output=True, creationflags=cf, timeout=timeout + 15)
-                if out.returncode == 0:
-                    break
-                log_debug(f"автообновление: curl вернул {out.returncode}: "
-                          f"{out.stderr.decode('utf-8', 'replace')[:200]}")
-                # 22 = HTTP-ошибка (404/503 на старте релиза) — ждём и штатно
-                # пробуем ещё раз; иные коды (сеть/DNS) тоже стоят одного повтора
-                if attempt < 2:
-                    time.sleep(5)
-            else:
-                return False
-        else:                       # крайний случай — без curl, через urllib
-            import urllib.request
-            req = urllib.request.Request(
-                LATEST_ZIP_URL,
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
-            with urllib.request.urlopen(req, timeout=timeout) as r, \
-                    open(dest, "wb") as f:
-                while True:
-                    chunk = r.read(1 << 16)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-        ok = _zip_is_valid_update(dest, expected_size)
-        if not ok:
-            if os.path.isfile(dest):
-                got = os.path.getsize(dest) if os.path.isfile(dest) else -1
-                log_debug(f"автообновление: архив не прошёл проверку "
-                          f"(размер {got}, ожидалось {expected_size})")
-                os.remove(dest)
-        return ok
-    except Exception as exc:
-        log_debug(f"автообновление: скачивание не удалось: {exc!r}")
-        try:
-            if os.path.isfile(dest):
-                os.remove(dest)
-        except OSError:
-            pass
-        return False
-
-
-def _ps_quote(path):
-    """Путь для вставки в одинарные кавычки PowerShell."""
-    return path.replace("'", "''")
-
-
-def build_update_script(exe, tmp, pid, newer):
-    """Скрипт помощника для обновления ПАКЕТОМ (onedir): дождаться выхода
-    старой копии, снять резервные копии exe и _internal, распаковать zip
-    в папку программы (конфиги рядом с exe не трогаем), запустить новую.
-    Сборка «папка» не распаковывается во Temp при каждом старте — антивирус
-    больше не выносит DLL из _MEI (корень старой боли «Failed to load
-    Python DLL»). Первый запуск после обновления иногда падает: антивирус
-    долго проверяет новые файлы — поэтому при неудаче перезапускаем новый
-    exe до 3 раз, старую версию возвращаем, только если все попытки
-    провалились. Любой откат — НЕ молча: возвращаем старую копию,
-    перезапускаем её (пользователь не должен остаться с закрытым
-    приложением); если newer задан — кладём маркер update_failed
-    (приложение при старте объяснит, что случилось); newer=None —
-    тихая миграция onefile → onedir без маркера: не вышло — продолжим
-    работать как onefile и попробуем при следующем запуске. Процесс к
-    моменту старта может быть уже завершён — Get-Process/Wait-Process
-    терпят это."""
-    appdir = os.path.dirname(exe)
-    bak = exe + ".bak"
-    internal = os.path.join(appdir, "_internal")
-    internal_bak = internal + ".bak"
-    marker = exe + ".update_failed"
-    lock = exe + ".install.lock"
-    # миграция — без маркера: это не «неудачное обновление», а фоновый
-    # переезд; сообщать пользователю не о чем
-    marker_line = "" if not newer else (
-        f"  Set-Content -LiteralPath '{_ps_quote(marker)}' "
-        f"-Value '{_ps_quote(newer)}' -Encoding ASCII\n")
-    # автоперезапуск после отката — ТОЛЬКО для обновления. Для миграции
-    # (newer=None) перезапуск запрещён: он превращает неудачный переезд
-    # в бесконечный цикл «onefile → миграция → сбой → откат → старт
-    # onefile» (файлы залочены / остатки .bak → помощник падает → catch
-    # возвращает старый onefile и запускает его снова). Не вышло — пусть
-    # onefile продолжит работу и попробует при СЛЕДУЮЩЕМ запуске человеком.
-    restart_line = "" if not newer else (
-        f"try {{ Start-Process '{_ps_quote(exe)}' }} catch {{}}\n")
-    return f"""$ErrorActionPreference = 'Stop'
-$old = Get-Process -Id {int(pid)} -ErrorAction SilentlyContinue
-if ($old) {{ try {{ Wait-Process -Id {int(pid)} -Timeout 90 }} catch {{}} }}
-# пульс lock-файла, пока живём: установка дольше 10 минут (антивирус
-# сканирует 25 МБ zip) без пульса выглядела бы «вислой» — следующий запуск
-# приложения снёс бы lock и запустил второго помощника (гонка за файлы).
-# Финал скрипта удаляет lock -> джоб сам доигрывает и завершается.
-$hb = Start-Job -ScriptBlock {{ param($p) while (Test-Path -LiteralPath $p) {{ try {{ (Get-Item -LiteralPath $p).LastWriteTime = Get-Date }} catch {{}}; Start-Sleep -Seconds 30 }} }} -ArgumentList '{_ps_quote(lock)}'
-Start-Sleep -Milliseconds 800
-try {{
-  if (-not (Test-Path -LiteralPath '{_ps_quote(tmp)}')) {{
-    throw 'downloaded archive is missing'
-  }}
-  # резервная копия текущего exe; _internal бэкапим только если он есть
-  # (миграция со старой onefile-сборки — копировать нечего)
-  $moved = $false
-  for ($i = 0; $i -lt 20; $i++) {{
-    try {{
-      Move-Item -LiteralPath '{_ps_quote(exe)}' -Destination '{_ps_quote(bak)}' -Force
-      $moved = $true
-      break
-    }} catch {{
-      Start-Sleep -Milliseconds 500
-    }}
-  }}
-  if (-not $moved) {{ throw 'cannot backup exe' }}
-  if (Test-Path -LiteralPath '{_ps_quote(internal)}') {{
-    Move-Item -LiteralPath '{_ps_quote(internal)}' -Destination '{_ps_quote(internal_bak)}' -Force
-  }}
-  try {{
-    Expand-Archive -LiteralPath '{_ps_quote(tmp)}' -DestinationPath '{_ps_quote(appdir)}' -Force
-  }} catch {{
-    throw 'archive is invalid or cannot be unpacked'
-  }}
-  if (-not (Test-Path -LiteralPath '{_ps_quote(exe)}')) {{ throw 'archive has no exe' }}
-  Remove-Item -LiteralPath '{_ps_quote(tmp)}' -Force -ErrorAction SilentlyContinue
-  $ok = $false
-  for ($attempt = 0; $attempt -lt 3 -and -not $ok; $attempt++) {{
-    $proc = Start-Process '{_ps_quote(exe)}' -PassThru
-    $died = $false
-    for ($i = 0; $i -lt 45; $i++) {{
-      Start-Sleep -Seconds 2
-      try {{ $proc.Refresh() }} catch {{}}
-      if ($proc.HasExited) {{ $died = $true; break }}
-      if ($proc.MainWindowTitle -eq 'Error') {{
-        try {{ $proc.Kill() }} catch {{}}
-        Start-Sleep -Seconds 3
-        $died = $true
-        break
-      }}
-      if ($proc.MainWindowTitle -like '*Wurm*') {{ $ok = $true; break }}
-    }}
-    if (-not $died -and -not $ok) {{ $ok = $true }}
-  }}
-  if (-not $ok) {{
-    Start-Sleep -Milliseconds 500
-    Move-Item -LiteralPath '{_ps_quote(bak)}' -Destination '{_ps_quote(exe)}' -Force
-    if (Test-Path -LiteralPath '{_ps_quote(internal_bak)}') {{
-      Remove-Item -LiteralPath '{_ps_quote(internal)}' -Recurse -Force -ErrorAction SilentlyContinue
-      Move-Item -LiteralPath '{_ps_quote(internal_bak)}' -Destination '{_ps_quote(internal)}' -Force
-    }}
-    throw 'updated exe failed to start'
-  }} else {{
-    Remove-Item -LiteralPath '{_ps_quote(bak)}' -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath '{_ps_quote(internal_bak)}' -Recurse -Force -ErrorAction SilentlyContinue
-  }}
-}} catch {{
-  if (Test-Path -LiteralPath '{_ps_quote(bak)}') {{
-    Move-Item -LiteralPath '{_ps_quote(bak)}' -Destination '{_ps_quote(exe)}' -Force -ErrorAction SilentlyContinue
-  }}
-  if (Test-Path -LiteralPath '{_ps_quote(internal_bak)}') {{
-    Remove-Item -LiteralPath '{_ps_quote(internal)}' -Recurse -Force -ErrorAction SilentlyContinue
-    Move-Item -LiteralPath '{_ps_quote(internal_bak)}' -Destination '{_ps_quote(internal)}' -Force
-  }}
-  Remove-Item -LiteralPath '{_ps_quote(tmp)}' -Force -ErrorAction SilentlyContinue
-  # откат — не молча: маркер (для обновления) + перезапуск прежней версии
-  {marker_line}  {restart_line}}}
-Remove-Item -LiteralPath '{_ps_quote(lock)}' -Force -ErrorAction SilentlyContinue
-Remove-Item $PSCommandPath -Force -ErrorAction SilentlyContinue
-"""
-
-
-def spawn_update_helper(exe, tmp, newer):
-    """Запустить отсоединённого помощника, который дождётся нашего выхода,
-    распакует скачанный zip в папку программы (с резервными копиями и
-    откатом) и стартанёт новую версию. True — помощник запущен.
-    Lock-файл гарантирует: помощник в системе только один — одновременные
-    помощники обновления и миграции гоняются за одни файлы и портят
-    установку (приводит к циклу перезапусков)."""
-    lock = exe + ".install.lock"
-    try:
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        try:
-            os.write(fd, str(os.getpid()).encode("ascii"))
-        finally:
-            os.close(fd)
-    except OSError:
-        log_debug("установка уже выполняется помощником — второй не запускаю")
-        return False
-    try:
-        script = build_update_script(exe, tmp, os.getpid(), newer)
-        fd, ps1 = tempfile.mkstemp(prefix="wct_update_", suffix=".ps1")
-        # BOM обязателен: Windows PowerShell 5.1 читает ps1 без BOM как ANSI
-        # и портит кириллицу в путях (скрипт падает, замена не происходит)
-        with os.fdopen(fd, "w", encoding="utf-8-sig") as f:
-            f.write(script)
-        # DETACHED_PROCESS нельзя: PowerShell без консоли молча не стартует.
-        # NO_WINDOW + NEW_PROCESS_GROUP — помощник живёт сам по себе.
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) \
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        subprocess.Popen(
-            ["powershell", "-NoProfile", "-WindowStyle", "Hidden",
-             "-ExecutionPolicy", "Bypass", "-File", ps1],
-            creationflags=flags, close_fds=True)
-        return True
-    except Exception as exc:
-        log_debug(f"автообновление: помощник не запущен: {exc!r}")
-        try:
-            os.remove(lock)
-        except OSError:
-            pass
-        return False
-
-
-def spawn_migrate_helper(exe, tmp):
-    """Тихая миграция onefile → onedir: тот же помощник, но без маркера
-    неудачи (newer=None) — не вышло, продолжим работать как onefile и
-    попробуем при следующем запуске."""
-    return spawn_update_helper(exe, tmp, None)
-
-
-def should_self_migrate(mine_ver, latest, installing):
-    """onefile → onedir: миграция оправдана, только если на сервере та же
-    самая версия и никто другой уже не устанавливает пакет. Если на сервере
-    новее — отступаем: автообновление до новой версии само переведёт
-    программу в папочную раскладку, а параллельная миграция лишь устроит
-    гонку двух помощников за одни файлы. Если на сервере СТАРШЕ, чем у нас,
-    (локальная новее публикуемой, бывает после отката релиза) — тоже
-    отступаем: миграция качает пакет LATEST-релиза, и это был бы откат
-    на старую сборку с уже исправленными багами."""
-    if installing:
-        return False
-    mine = parse_version(mine_ver)
-    if mine is None or latest is None:
-        return True            # версию не сравнить — мигрируем как раньше
-    return latest == mine
-
-
-def cleanup_stale_install_artifacts(exe):
-    """Жёстко упавший помощник оставляет lock и недоустановленные zip.
-    Подчищаем только давно не тронутое: живой помощник файлы держит
-    свежими, его не трогаем."""
-    for suffix in (".install.lock", ".migrate.zip", ".update.zip"):
-        p = exe + suffix
-        try:
-            if os.path.isfile(p)                     and time.time() - os.path.getmtime(p) > 600:
-                os.remove(p)
-        except OSError:
-            pass
 
 # Корни установки Wurm Online: Steam-версия и автономный клиент с сайта
 # (у него данные лежат в домашней папке пользователя). Подпапка игрока
@@ -2415,8 +2102,7 @@ DEFAULTS = {
     "auto_copy_reply": True,           # перевод ответа — сразу в буфер обмена
     "sound_channels": [],   # каналы со звуком на новые сообщения (иконка 🔊)
     "notify_channels": [],  # каналы с уведомлениями на новые сообщения (🔔)
-    "auto_update": True,    # автоустановка обновлений: спросить, скачать,
-                            # заменить, перезапустить (вкл. по умолчанию)
+    "update_skipped": "",  # версия, о которой пользователь просил не напоминать
     "gap_lines": True,      # пустая строка-разделитель между сообщениями
     "alerts": [],                      # сигналы: channels/pattern/enabled/...
 }
@@ -2674,36 +2360,16 @@ I18N = {
         "search_hint": "Двойной клик по результату — перейти ко вкладке",
         "tray_show": "Показать",
         "tray_quit": "Выход",
-        "opt_auto_update": "Автоматически скачивать и устанавливать обновления",
         "opt_gap": "Пустая строка-разделитель между сообщениями",
-        "update_dl_title": "Обновление переводчика",
         "update_ask_title": "Доступна новая версия",
-        "update_ask_msg": "Вышла версия {new} (у вас {cur}).\n"
-                          "Скачать и установить?",
+        "update_ask_msg": "Вышла версия {new} (у вас {cur}).\nОткрыть страницу загрузки?",
         "btn_check_updates": "Проверить обновления",
         "update_none": "У вас последняя версия ({cur}).",
         "update_check_failed": "Не удалось проверить обновления.\n"
                                "Проверьте подключение к сети.",
-        "update_download_failed": "Не удалось скачать обновление. \n"
-                               "Проверьте подключение к сети и повторите.",
-        "update_failed_notice":
-            "Обновление до версии {ver} не установилось — программа работает "
-            "в прежней версии, всё в порядке.\n"
-            "Если это повторится, возможно, мешает антивирус — тогда "
-            "добавьте папку с программой в его исключения.",
-        "update_failed_download": "Скачать вручную",
         "update_ask_no_remind": "Не напоминать об этом обновлении",
         "update_yes": "Да",
         "update_no": "Нет",
-        "update_downloading": "Скачивание версии v{ver}…\n"
-                             "Окно закроется само, переводчик перезапустится.",
-        "update_restarting": "Обновление скачано. Перезапуск…",
-        "update_failed": "Не удалось скачать обновление.\n"
-                         "Открыть страницу загрузки?",
-        "update_msg": "Доступна новая версия v{new} (у вас v{cur}).\n\n"
-                      "Открыть страницу загрузки?\n"
-                      "(Скачанный exe можно положить поверх старого — "
-                      "настройки сохранятся)",
         "instance_msg": "Приложение уже запущено.\n\n"
                         "Да — активировать уже запущенное\n"
                         "Нет — закрыть его и запустить новое\n"
@@ -2875,37 +2541,16 @@ I18N = {
         "search_hint": "Double-click a result to jump to its tab",
         "tray_show": "Show",
         "tray_quit": "Exit",
-        "opt_auto_update": "Automatically download and install updates",
         "opt_gap": "Blank separator line between messages",
-        "update_dl_title": "Translator update",
         "update_ask_title": "Update available",
-        "update_ask_msg": "Version {new} is available (you have {cur}).\n"
-                          "Download and install it now?",
+        "update_ask_msg": "Version {new} is available (you have {cur}).\nOpen the download page?",
         "btn_check_updates": "Check for updates",
         "update_none": "You have the latest version ({cur}).",
         "update_check_failed": "Couldn't check for updates.\n"
                                "Check your internet connection.",
-        "update_download_failed": "Could not download the update. \n"
-                               "Check your internet connection and try again.",
-        "update_failed_notice":
-            "The update to {ver} didn't install — the app is still running "
-            "the previous version, everything is fine.\n"
-            "If this keeps happening, your antivirus may be blocking it — "
-            "add the program's folder to its exclusions.",
-        "update_failed_download": "Download manually",
         "update_ask_no_remind": "Don't remind me about this update",
         "update_yes": "Yes",
         "update_no": "No",
-        "update_downloading": "Downloading v{ver}…\n"
-                             "This window will close itself and the translator "
-                             "will restart.",
-        "update_restarting": "Update downloaded. Restarting…",
-        "update_failed": "Could not download the update.\n"
-                         "Open the download page?",
-        "update_msg": "A new version v{new} is available (you have v{cur}).\n\n"
-                      "Open the download page?\n"
-                      "(You can place the downloaded exe over the old one — "
-                      "settings are kept)",
         "instance_msg": "The application is already running.\n\n"
                         "Yes — activate the running one\n"
                         "No — close it and start a new one\n"
@@ -3078,37 +2723,16 @@ I18N = {
         "search_hint": "Duplo clique num resultado para ir à aba",
         "tray_show": "Mostrar",
         "tray_quit": "Sair",
-        "opt_auto_update": "Baixar e instalar atualizações automaticamente",
         "opt_gap": "Linha em branco separando as mensagens",
-        "update_dl_title": "Atualização do tradutor",
         "update_ask_title": "Nova versão disponível",
-        "update_ask_msg": "Versão {new} disponível (você tem {cur}).\n"
-                          "Baixar e instalar agora?",
+        "update_ask_msg": "Versão {new} disponível (você tem {cur}).\nAbrir a página de download?",
         "btn_check_updates": "Verificar atualizações",
         "update_none": "Você tem a versão mais recente ({cur}).",
         "update_check_failed": "Não foi possível verificar atualizações.\n"
                                "Verifique a conexão.",
-        "update_download_failed": "Não foi possível baixar a atualização. \n"
-                               "Verifique a conexão e tente novamente.",
-        "update_failed_notice":
-            "A atualização para a versão {ver} não foi instalada — o "
-            "programa continua na versão anterior, está tudo bem.\n"
-            "Se isso se repetir, pode ser o antivírus — nesse caso, "
-            "adicione a pasta do programa às exclusões dele.",
-        "update_failed_download": "Baixar manualmente",
         "update_ask_no_remind": "Não lembrar desta atualização",
         "update_yes": "Sim",
         "update_no": "Não",
-        "update_downloading": "Baixando a versão v{ver}…\n"
-                             "Esta janela se fechará sozinha e o tradutor "
-                             "reiniciará.",
-        "update_restarting": "Atualização baixada. Reiniciando…",
-        "update_failed": "Não foi possível baixar a atualização.\n"
-                         "Abrir a página de download?",
-        "update_msg": "Nova versão v{new} disponível (você tem v{cur}).\n\n"
-                      "Abrir a página de download?\n"
-                      "(O exe baixado pode substituir o antigo — as "
-                      "configurações ficam)",
         "instance_msg": "O aplicativo já está em execução.\n\n"
                         "Sim — ativar o em execução\n"
                         "Não — fechá-lo e iniciar um novo\n"
@@ -3287,39 +2911,16 @@ I18N = {
         "search_hint": "Doppelklick auf ein Ergebnis springt zum Tab",
         "tray_show": "Anzeigen",
         "tray_quit": "Beenden",
-        "opt_auto_update": "Updates automatisch herunterladen und installieren",
         "opt_gap": "Leerzeile zwischen den Nachrichten",
-        "update_dl_title": "Update des Übersetzers",
         "update_ask_title": "Neue Version verfügbar",
-        "update_ask_msg": "Version {new} ist verfügbar (installiert: {cur}).\n"
-                          "Jetzt herunterladen und installieren?",
+        "update_ask_msg": "Version {new} ist verfügbar (installiert: {cur}).\nDownload-Seite öffnen?",
         "btn_check_updates": "Nach Updates suchen",
         "update_none": "Sie haben die neueste Version ({cur}).",
         "update_check_failed": "Update-Prüfung fehlgeschlagen.\n"
                                "Verbindung prüfen.",
-        "update_download_failed": "Das Update konnte nicht heruntergeladen werden. \n"
-                               "Verbindung prüfen und erneut versuchen.",
         "update_ask_no_remind": "Nicht mehr an dieses Update erinnern",
-        "update_failed_notice":
-            "Das Update auf Version {ver} wurde nicht installiert — das "
-            "Programm läuft weiterhin in der alten Version, alles ist in "
-            "Ordnung.\n"
-            "Wenn sich das wiederholt, blockiert eventuell Ihr "
-            "Antivirenprogramm — fügen Sie dann den Programmordner zu den "
-            "Ausnahmen hinzu.",
-        "update_failed_download": "Manuell herunterladen",
         "update_yes": "Ja",
         "update_no": "Nein",
-        "update_downloading": "Version v{ver} wird heruntergeladen…\n"
-                             "Dieses Fenster schließt sich von selbst, der "
-                             "Übersetzer startet neu.",
-        "update_restarting": "Update heruntergeladen. Neustart…",
-        "update_failed": "Das Update konnte nicht heruntergeladen werden.\n"
-                         "Download-Seite öffnen?",
-        "update_msg": "Neue Version v{new} verfügbar (Sie haben v{cur}).\n\n"
-                      "Download-Seite öffnen?\n"
-                      "(Die heruntergeladene exe kann über die alte gelegt "
-                      "werden — Einstellungen bleiben erhalten)",
         "instance_msg": "Die Anwendung läuft bereits.\n\n"
                         "Ja — laufende aktivieren\n"
                         "Nein — beenden und neue starten\n"
@@ -3495,38 +3096,16 @@ I18N = {
         "search_hint": "Doble clic en un resultado para ir a su pestaña",
         "tray_show": "Mostrar",
         "tray_quit": "Salir",
-        "opt_auto_update": "Descargar e instalar actualizaciones "
-                          "automáticamente",
         "opt_gap": "Línea en blanco separando los mensajes",
-        "update_dl_title": "Actualización del traductor",
         "update_ask_title": "Nueva versión disponible",
-        "update_ask_msg": "Versión {new} disponible (tienes {cur}).\n"
-                          "¿Descargar e instalar ahora?",
+        "update_ask_msg": "Versión {new} disponible (tienes {cur}).\n¿Abrir la página de descarga?",
         "btn_check_updates": "Buscar actualizaciones",
         "update_none": "Tienes la versión más reciente ({cur}).",
         "update_check_failed": "No se pudieron buscar actualizaciones.\n"
                                "Comprueba la conexión.",
-        "update_download_failed": "No se pudo descargar la actualización. \n"
-                               "Comprueba la conexión y reintenta.",
-        "update_failed_notice":
-            "La actualización a la versión {ver} no se instaló — el programa "
-            "sigue en la versión anterior, no pasa nada.\n"
-            "Si se repite, puede ser el antivirus; en ese caso, añade la "
-            "carpeta del programa a sus exclusiones.",
-        "update_failed_download": "Descargar manualmente",
         "update_ask_no_remind": "No recordar esta actualización",
         "update_yes": "Sí",
         "update_no": "No",
-        "update_downloading": "Descargando la versión v{ver}…\n"
-                             "Esta ventana se cerrará sola y el traductor "
-                             "se reiniciará.",
-        "update_restarting": "Actualización descargada. Reiniciando…",
-        "update_failed": "No se pudo descargar la actualización.\n"
-                         "¿Abrir la página de descarga?",
-        "update_msg": "Nueva versión v{new} disponible (usted tiene v{cur}).\n\n"
-                      "¿Abrir la página de descarga?\n"
-                      "(El exe descargado puede reemplazar al anterior — la "
-                      "configuración se conserva)",
         "instance_msg": "La aplicación ya está en ejecución.\n\n"
                         "Sí — activar la abierta\n"
                         "No — cerrarla e iniciar una nueva\n"
@@ -3704,39 +3283,16 @@ I18N = {
         "search_hint": "Double-clic sur un résultat pour aller à son onglet",
         "tray_show": "Afficher",
         "tray_quit": "Quitter",
-        "opt_auto_update": "Télécharger et installer les mises à jour "
-                          "automatiquement",
         "opt_gap": "Ligne vide séparant les messages",
-        "update_dl_title": "Mise à jour du traducteur",
         "update_ask_title": "Nouvelle version disponible",
-        "update_ask_msg": "Version {new} disponible (vous avez {cur}).\n"
-                          "Télécharger et installer maintenant ?",
+        "update_ask_msg": "Version {new} disponible (vous avez {cur}).\nOuvrir la page de téléchargement ?",
         "btn_check_updates": "Rechercher des mises à jour",
         "update_none": "Vous avez la dernière version ({cur}).",
         "update_check_failed": "Échec de la recherche de mises à jour.\n"
                                "Vérifiez la connexion.",
-        "update_download_failed": "Impossible de télécharger la mise à jour. \n"
-                               "Vérifiez la connexion et réessayez.",
         "update_ask_no_remind": "Ne plus me rappeler cette mise à jour",
-        "update_failed_notice":
-            "La mise à jour vers la version {ver} ne s'est pas installée — "
-            "le programme fonctionne toujours avec l'ancienne version, tout "
-            "va bien.\n"
-            "Si cela se reproduit, c'est peut-être l'antivirus — ajoutez "
-            "alors le dossier du programme à ses exclusions.",
-        "update_failed_download": "Télécharger manuellement",
         "update_yes": "Oui",
         "update_no": "Non",
-        "update_downloading": "Téléchargement de la version v{ver}…\n"
-                             "Cette fenêtre se fermera toute seule et le "
-                             "traducteur redémarrera.",
-        "update_restarting": "Mise à jour téléchargée. Redémarrage…",
-        "update_failed": "Impossible de télécharger la mise à jour.\n"
-                         "Ouvrir la page de téléchargement ?",
-        "update_msg": "Nouvelle version v{new} disponible (vous avez v{cur}).\n\n"
-                      "Ouvrir la page de téléchargement ?\n"
-                      "(L'exe téléchargé peut remplacer l'ancien — les "
-                      "réglages sont conservés)",
         "instance_msg": "L'application est déjà en cours d'exécution.\n\n"
                         "Oui — activer celle qui tourne\n"
                         "Non — la fermer et en lancer une nouvelle\n"
@@ -3903,30 +3459,15 @@ I18N = {
         "search_hint": "双击结果跳转到对应标签页",
         "tray_show": "显示",
         "tray_quit": "退出",
-        "opt_auto_update": "自动下载并安装更新",
         "opt_gap": "消息之间的空分隔行",
-        "update_dl_title": "翻译器更新",
         "update_ask_title": "新版本可用",
-        "update_ask_msg": "新版本 {new} 可用（当前 {cur}）。\n立即下载并安装？",
+        "update_ask_msg": "新版本 {new} 可用（当前 {cur}）。\n打开下载页面？",
         "btn_check_updates": "检查更新",
         "update_none": "已是最新版本（{cur}）。",
         "update_check_failed": "检查更新失败。\n请检查网络连接。",
-        "update_download_failed": "下载更新失败。\n"
-                               "请检查网络连接后重试。",
-        "update_failed_notice":
-            "更新到版本 {ver} 未能安装——程序仍在运行旧版本，一切正常。\n"
-            "如果再次发生，可能是杀毒软件阻止——请将程序文件夹加入其排除列表。",
-        "update_failed_download": "手动下载",
         "update_ask_no_remind": "不再提醒此更新",
         "update_yes": "是",
         "update_no": "否",
-        "update_downloading": "正在下载 v{ver} 版本…\n"
-                             "此窗口将自动关闭，翻译器会重新启动。",
-        "update_restarting": "更新已下载。正在重新启动…",
-        "update_failed": "无法下载更新。\n打开下载页面？",
-        "update_msg": "新版本 v{new} 可用（当前 v{cur}）。\n\n"
-                      "打开下载页面？\n"
-                      "（下载的 exe 可直接覆盖旧文件 — 设置会保留）",
         "instance_msg": "应用程序已在运行。\n\n"
                         "是 — 激活正在运行的实例\n"
                         "否 — 关闭它并启动新实例\n"
@@ -4047,91 +3588,6 @@ def run_gui():
         log_debug(f"ОШИБКА ОБРАБОТЧИКА Tk: {exc_type.__name__}: {exc}\n"
                   + "".join(traceback.format_tb(tb)))
     root.report_callback_exception = _tk_error
-
-    # ---------------- маркер неудачного обновления ----------------
-    # Помощник обновления при откате возвращает старую копию exe, перезапускает
-    # её и кладёт рядом маркер <exe>.update_failed с номером желаемой версии.
-    # Показываем тихую плашку над статусной строкой (не модальный диалог —
-    # тревожное окно при старте пугает далёких от IT пользователей): нейтральный
-    # тон, без слов про удаление файлов, со ссылкой на страницу загрузки.
-    def check_update_failure_marker():
-        if not getattr(sys, "frozen", False):
-            return
-        marker = sys.executable + ".update_failed"
-        try:
-            with open(marker, "r", encoding="utf-8", errors="replace") as f:
-                attempted = f.read().strip()
-            os.remove(marker)
-        except OSError:
-            return
-        try:
-            show_update_failure_note(attempted or "?")
-        except Exception as exc:
-            log_debug(f"маркер неудачного обновления: {exc!r}")
-    root.after(400, check_update_failure_marker)
-
-    # ---------------- тихая миграция onefile → onedir ----------------
-    # Однофайловая сборка при каждом старте распаковывает себя во
-    # Temp\_MEI — антивирус выносит Python DLL, старт падает. Поэтому
-    # onefile-версия при первом запуске сама фоном качает zip последнего
-    # релиза и мигрирует себя в папочную раскладку (exe + _internal) рядом
-    # с собой, затем перезапускается уже папочной. Без сети / при сбое
-    # молча продолжает работать как onefile и попробует снова при
-    # следующем запуске. shutdown_for_update определён ниже — вызов через
-    # root.after безопасен (выполнится после построения интерфейса).
-    # ВАЖНО: PyInstaller 6.x выставляет sys._MEIPASS и для ПАПОЧНОЙ
-    # сборки (папка _internal рядом с exe) — по одному hasattr(sys,
-    # '_MEIPASS') форматы уже не различить, и onedir попадала в миграцию
-    # на каждом старте: скачивала zip, звала помощника, перезапускала
-    # себя — бесконечный цикл. Мигрировать должна только истинная onefile
-    # (признак: распаковка во Temp-папку _MEIxxxx).
-    def maybe_self_migrate():
-        if not _is_onefile_bundle():
-            return                      # только onefile-сборка
-        def work():
-            info = latest_release_info(timeout=8)
-            latest = info[0] if info else None
-            if not should_self_migrate(APP_VERSION, latest,
-                                       bool(state.get("installing"))):
-                if (latest and parse_version(APP_VERSION)
-                        and latest > parse_version(APP_VERSION)):
-                    log_debug("миграция: на сервере новее — пропускаю, "
-                              "обновление само переведёт в папочную раскладку")
-                else:
-                    log_debug("миграция: пропускаю (установка уже идёт)")
-                return
-            tmp = sys.executable + ".migrate.zip"
-            ok = download_update(tmp)
-            if not ok:
-                log_debug("миграция: zip не скачался — работаем как onefile")
-                return
-            if state.get("installing"):
-                # пока качали, запустилось автообновление — оно важнее
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
-                log_debug("миграция: отступаю — началась установка обновления")
-                return
-            if spawn_migrate_helper(sys.executable, tmp):
-                # флаг — только после успешного запуска помощника: иначе,
-                # если spawn вернул False (чужой свежий lock), флаг застрянет
-                # и download_and_restart будет молча отклонять обновления
-                # до конца сессии
-                state["installing"] = True
-                log_debug("миграция: помощник запущен, перезапуск "
-                          "в папочной раскладке")
-                root.after(800, shutdown_for_update)
-            else:
-                # помощник не запустился — недокачанный zip не оставляем
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
-        threading.Thread(target=work, daemon=True).start()
-    root.after(2000, maybe_self_migrate)
-    if getattr(sys, "frozen", False):
-        cleanup_stale_install_artifacts(sys.executable)
 
     stop_event = threading.Event()
     state = {"running": False, "watchers": [], "worker": None,
@@ -4868,26 +4324,6 @@ def run_gui():
     # ---------------- нижняя панель ----------------
     bottom = ttk.Frame(root)
     bottom.pack(fill="x", padx=8, pady=(2, 8))
-    # плашка «обновление не установилось» — заранее создана, но не упакована:
-    # появится только если при старте найдётся маркер отката от помощника
-    upd_note = ttk.Frame(root)
-
-    def show_update_failure_note(ver):
-        """Тихое уведомление вместо модального диалога: факт без тревоги,
-        ссылка на страницу загрузки, крестик скрывает плашку насовсем."""
-        ttk.Label(upd_note, text=tr("update_failed_notice", ver=ver),
-                  foreground="#8a6d1d", wraplength=520,
-                  justify="left").pack(side="left", fill="x", expand=True)
-        dl = tk.Label(upd_note, text=tr("update_failed_download"),
-                      fg="#005a9e", cursor="hand2",
-                      font=("Segoe UI", 9, "underline"))
-        dl.pack(side="left", padx=(8, 4))
-        dl.bind("<Button-1>",
-                lambda _e: os.startfile(RELEASES_PAGE))
-        close = tk.Label(upd_note, text="✕", cursor="hand2", fg="#999999")
-        close.pack(side="left", padx=(2, 0))
-        close.bind("<Button-1>", lambda _e: upd_note.destroy())
-        upd_note.pack(fill="x", padx=8, pady=(2, 0), before=bottom)
     # два ряда: статус — отдельно, чтобы длинный текст статуса не вытеснял
     # кнопки поиска/раскопок за край окна на узкой ширине
     status_row = ttk.Frame(bottom)
@@ -5662,22 +5098,21 @@ def run_gui():
             tray_icon[0] = None
 
     def check_updates_silent():
-        """Фоновая проверка обновлений; диалог — только если есть новее."""
+        """Фоновая проверка; диалог — только если вышла новая версия."""
         run_update_check(manual=False)
 
     def run_update_check(manual=False):
-        """Проверка релизов на GitHub. manual=True — по кнопке в настройках:
-        ответ в любом случае (ошибка сети / уже последняя / есть новее)."""
+        """Проверить номер релиза на GitHub. Файлы не скачиваются."""
         import tkinter.messagebox as mb
+
         def work():
-            info = latest_release_info()
-            if info is None:
+            latest = check_latest_release()
+            if latest is None:
                 if manual:
                     root.after(0, lambda: mb.showwarning(
                         tr("update_ask_title"), tr("update_check_failed"),
                         parent=root))
                 return
-            latest, asset_size = info
             mine = parse_version(APP_VERSION)
             if mine is None or latest <= mine:
                 if manual:
@@ -5685,41 +5120,30 @@ def run_gui():
                         tr("update_ask_title"),
                         tr("update_none", cur=APP_VERSION), parent=root))
                 return
-            root.after(0, lambda: auto_update_flow(
-                latest, manual=manual, asset_size=asset_size))
+            root.after(0, lambda latest=latest: offer_update(
+                latest, manual=manual))
+
         threading.Thread(target=work, daemon=True).start()
 
-    def offer_update(latest):
-        import tkinter.messagebox as mb
+    def offer_update(latest, manual=False):
+        """Предложить открыть страницу релиза. Без установки и перезапуска."""
         newer = ".".join(str(x) for x in latest)
-        if mb.askyesno(
-                tr("app_title"),
-                tr("update_msg", new=newer, cur=APP_VERSION),
-                icon="info"):
-            try:
-                os.startfile(RELEASES_PAGE)
-            except Exception as exc:
-                log_debug(f"не удалось открыть страницу релизов: {exc!r}")
-
-    def shutdown_for_update():
-        """Аккуратный выход: потоки слежения и трей остановятся с процессом."""
-        log_debug("автообновление: завершение работы для замены exe")
-        stop_event.set()
+        if not manual and cfg.get("update_skipped") == newer:
+            log_debug(f"обновления: напоминание о v{newer} отключено")
+            return
+        open_page, dont_remind = ask_open_update(newer)
+        if dont_remind:
+            cfg["update_skipped"] = newer
+            save_config(cfg)
+        if not open_page:
+            return
         try:
-            if tray_icon[0] is not None:
-                tray_icon[0].stop()
-        except Exception:
-            pass
-        try:
-            root.destroy()
-        except Exception:
-            pass
+            os.startfile(RELEASES_PAGE)
+        except Exception as exc:
+            log_debug(f"не удалось открыть страницу релизов: {exc!r}")
 
-    def ask_download_update(newer):
-        """Вопрос перед скачиванием: «Да» / «Нет» + галочка «не напоминать».
-        Возвращает (скачать, не_напоминать). Скачивание закроет приложение,
-        поэтому вопрос — явный, со своим окном (нужна галочка, messagebox
-        её не умеет)."""
+    def ask_open_update(newer):
+        """Вопрос «открыть страницу?» и галочка «не напоминать»."""
         res = {}
         win = tk.Toplevel(root)
         win.title(tr("update_ask_title"))
@@ -5735,10 +5159,11 @@ def run_gui():
         row = ttk.Frame(frm)
         row.pack(anchor="e", pady=(12, 0))
 
-        def done(download):
-            res["dl"] = download
+        def done(open_page):
+            res["open"] = open_page
             res["skip"] = bool(skip_var.get())
             win.destroy()
+
         ttk.Button(row, text=tr("update_no"),
                    command=lambda: done(False)).pack(side="right")
         ttk.Button(row, text=tr("update_yes"),
@@ -5751,94 +5176,7 @@ def run_gui():
         win.geometry(f"+{x}+{y}")
         win.grab_set()
         win.wait_window(win)
-        return bool(res.get("dl")), bool(res.get("skip"))
-
-    def auto_update_flow(latest, manual=False, asset_size=None):
-        """Новая версия найдена: скачать-установить-перезапустить.
-        manual=True — запрос по кнопке «Проверить обновления»: полный флоу
-        даже при выключенной галочке автообновления (пользователь явно
-        попросил). Фоновая проверка при выключенной галочке молчит —
-        без диалогов и без переходов на сайт. asset_size — размер zip-ассета
-        из API, для проверки целостности скачивания."""
-        if not getattr(sys, "frozen", False):
-            offer_update(latest)
-            return
-        if not manual and not cfg.get("auto_update"):
-            log_debug("автообновление: есть новее, но галочка выключена")
-            return
-        newer = ".".join(str(x) for x in latest)
-        # галочка «не напоминать» от этой версии — не донимаем; для другой
-        # версии спросим снова
-        if cfg.get("update_skipped") == newer:
-            log_debug(f"автообновление: v{newer} пропущена пользователем")
-            return
-        # перед скачиванием — явный вопрос: это необратимо закроет приложение
-        download, dont_remind = ask_download_update(newer)
-        if not download:
-            if dont_remind:
-                cfg["update_skipped"] = newer
-                save_config(cfg)
-            log_debug(f"автообновление: пользователь отказался от v{newer} "
-                      f"(не напоминать: {dont_remind})")
-            return
-        download_and_restart(latest, asset_size=asset_size)
-
-    def download_and_restart(latest, asset_size=None):
-        """Скачивание с окном прогресса, подмена exe и перезапуск. Неудача
-        скачивания — понятный вопрос «повторить?», а не молчаливый уход
-        на сайт GitHub."""
-        import tkinter.messagebox as mb
-        if state.get("installing"):
-            log_debug("автообновление: установка уже запущена "
-                      "(миграция) — повторный вызов проигнорирован")
-            return
-        exe = sys.executable
-        tmp = exe + ".update.zip"
-        newer = ".".join(str(x) for x in latest)
-        win = tk.Toplevel(root)
-        win.title(tr("update_dl_title"))
-        win.transient(root)
-        win.resizable(False, False)
-        win.attributes("-topmost", True)
-        lbl = ttk.Label(win, text=tr("update_downloading", ver=newer),
-                        padding=14, wraplength=320, justify="left")
-        lbl.pack()
-        win.update_idletasks()
-        log_debug(f"автообновление: скачивание v{newer}")
-
-        def work():
-            ok = download_update(tmp, expected_size=asset_size)
-            root.after(0, lambda: finish(ok))
-
-        def finish(ok):
-            if not ok:
-                log_debug("автообновление: скачивание не удалось")
-                try:
-                    win.destroy()
-                except tk.TclError:
-                    pass
-                if mb.askretrycancel(tr("update_ask_title"),
-                                     tr("update_download_failed"),
-                                     parent=root):
-                    download_and_restart(latest, asset_size=asset_size)
-                else:
-                    offer_update(latest)    # крайний случай — страница релизов
-                return
-            if not spawn_update_helper(exe, tmp, newer):
-                try:
-                    win.destroy()
-                except tk.TclError:
-                    pass
-                offer_update(latest)
-                return
-            lbl.config(text=tr("update_restarting"))
-            win.update_idletasks()
-            log_debug("автообновление: помощник запущен, перезапуск")
-            state["installing"] = True
-            # помощник уже ждёт нашего выхода
-            root.after(900, shutdown_for_update)
-
-        threading.Thread(target=work, daemon=True).start()
+        return bool(res.get("open")), bool(res.get("skip"))
 
     # ---------------- диалог настроек перевода ----------------
     def open_settings_dialog():
@@ -5854,7 +5192,6 @@ def run_gui():
 
         cur_var = tk.BooleanVar(value=bool(cfg.get("translate_currency", True)))
         copy_var = tk.BooleanVar(value=bool(cfg.get("auto_copy_reply", True)))
-        upd_var = tk.BooleanVar(value=bool(cfg.get("auto_update")))
         gap_var = tk.BooleanVar(value=bool(cfg.get("gap_lines", True)))
         snd_ids = list(BUILTIN_SOUNDS)
         snd_names = [tr(f"snd_{s}") for s in snd_ids]
@@ -5866,7 +5203,6 @@ def run_gui():
         def apply(*_args):
             cfg["translate_currency"] = bool(cur_var.get())
             cfg["auto_copy_reply"] = bool(copy_var.get())
-            cfg["auto_update"] = bool(upd_var.get())
             save_config(cfg)
             # закэшированные сообщения помнят прежнее состояние опции
             # («20 серебра» после её выключения) — кэш сбрасываем
@@ -5895,14 +5231,11 @@ def run_gui():
         ttk.Checkbutton(box, text=tr("opt_auto_copy"),
                         variable=copy_var, command=apply).pack(anchor="w",
                                                                pady=2)
-        ttk.Checkbutton(box, text=tr("opt_auto_update"),
-                        variable=upd_var, command=apply).pack(anchor="w",
-                                                            pady=2)
         ttk.Checkbutton(box, text=tr("opt_gap"),
                         variable=gap_var, command=apply_gap).pack(anchor="w",
                                                                   pady=2)
-        # ручная проверка: результат — сообщение (нет новее / ошибка сети)
-        # или тот же вопрос про скачивание, что и при автопроверке
+        # Ручная проверка показывает результат всегда; при новой версии
+        # предлагает только открыть страницу загрузки в браузере.
         ttk.Button(box, text=tr("btn_check_updates"),
                    command=lambda: run_update_check(manual=True)
                    ).pack(anchor="w", padx=(22, 0), pady=(0, 4))
@@ -7060,8 +6393,13 @@ def self_test():
     # пишет файл рядом с exe)
     import tempfile as _tf
     _orig_g = GLOSSARY_FILE
+    _orig_g_cache = dict(_glossary_cache)
     globals()["GLOSSARY_FILE"] = os.path.join(
         _tf.mkdtemp(prefix="wct_selftest_g_"), "wurm_glossary.json")
+    # До этого места переводные проверки уже могли заполнить кэш. На чистой
+    # сборке старый и новый пути оба отсутствуют (mtime=None), поэтому без
+    # явного сброса самотест не создавал временный файл и ложно падал.
+    _glossary_cache.update(mtime=None, entries=None)
     try:
         entries = glossary_entries()
         created = os.path.isfile(GLOSSARY_FILE)
@@ -7100,6 +6438,8 @@ def self_test():
         ok = False
         print(f"  [FAIL] словарь: {exc}")
     globals()["GLOSSARY_FILE"] = _orig_g
+    _glossary_cache.clear()
+    _glossary_cache.update(_orig_g_cache)
     # валюта: защита токенами и восстановление словами на целевом языке
     try:
         cases = [
@@ -7245,187 +6585,32 @@ def self_test():
     except Exception as exc:
         ok = False
         print(f"  [FAIL] упоминание имени: {exc}")
-    # скрипт помощника автообновления: пути экранированы, все шаги на месте
+    # Обновления: только номер версии и ссылка. Скачивания, подмены файлов,
+    # PowerShell-помощника, миграции и перезапуска в приложении больше нет.
     try:
-        s = build_update_script(r"C:\My Apps\WCT.exe",
-                                r"C:\My Apps\WCT.exe.update.zip", 1234, "9.9.9")
-        good = ("Wait-Process -Id 1234" in s
-                # пульс lock-файла: установка дольше 600 с иначе похожа на
-                # «вислый» lock, и следующий запуск приложения запустил бы
-                # второго помощника (гонка за одни файлы)
-                and "Start-Job" in s
-                and "LastWriteTime = Get-Date" in s
-                and "Move-Item -LiteralPath 'C:\\My Apps\\WCT.exe' "
-                    "-Destination 'C:\\My Apps\\WCT.exe.bak'" in s
-                and "'C:\\My Apps\\_internal' -Destination "
-                    "'C:\\My Apps\\_internal.bak'" in s
-                and "Expand-Archive -LiteralPath "
-                    "'C:\\My Apps\\WCT.exe.update.zip' -DestinationPath "
-                    "'C:\\My Apps'" in s
-                and "Start-Process 'C:\\My Apps\\WCT.exe' -PassThru" in s
-                and "$proc.HasExited" in s
-                and "MainWindowTitle -eq 'Error'" in s
-                and "$attempt -lt 3" in s
-                # откат — не молча: маркер неудачи + перезапуск старой копии
-                and "Set-Content -LiteralPath "
-                    "'C:\\My Apps\\WCT.exe.update_failed'" in s
-                and "Start-Process 'C:\\My Apps\\WCT.exe' }" in s
-                and "if (-not $ok)" in s
-                and "catch" in s)
-        ok &= good
-        print(f"  [{'OK ' if good else 'FAIL'}] автообновление: скрипт "
-              f"помощника — ожидание, резервные копии, распаковка zip, "
-              f"запуск, откат")
-    except Exception as exc:
-        ok = False
-        print(f"  [FAIL] автообновление: {exc}")
-    # защита от петли миграции: незамороженный запуск (исходник, самотест)
-    # не onefile; миграция не должна стартовать и в папочной сборке
-    # (PyInstaller 6.x выставляет _MEIPASS и для onedir — см.
-    # _is_onefile_bundle)
-    try:
-        good0 = (_is_onefile_bundle() is False)
-        ok &= good0
-        print(f"  [{'OK ' if good0 else 'FAIL'}] миграция: незамороженный "
-              f"запуск не считается onefile")
-    except Exception as exc:
-        ok = False
-        print(f"  [FAIL] миграция: {exc}")
-    # миграция onefile → onedir: тот же помощник, но БЕЗ маркера неудачи
-    # (тихий фоновый переезд: не вышло — продолжим работать как onefile)
-    try:
-        s2 = build_update_script(r"C:\My Apps\WCT.exe",
-                                 r"C:\My Apps\WCT.exe.migrate.zip", 1234, None)
-        good2 = ("Expand-Archive" in s2
-                 and "update_failed" not in s2
-                 # миграция НЕ перезапускает откаченный onefile: иначе
-                 # сбой переезда превращается в бесконечный цикл
-                 # «onefile → миграция → сбой → откат → старт onefile»
-                 and "Start-Process 'C:\\My Apps\\WCT.exe' }" not in s2)
-        ok &= good2
-        print(f"  [{'OK ' if good2 else 'FAIL'}] миграция onefile → onedir: "
-              f"скрипт помощника без маркера неудачи")
-    except Exception as exc:
-        ok = False
-        print(f"  [FAIL] миграция: {exc}")
-    # защита от гонки помощников: одновременная миграция и обновление
-    # портят друг другу файлы -> цикл перезапусков. Миграция отступает,
-    # если на сервере новее (обновление само переведёт в папочную раскладку)
-    # или установка уже идёт; lock-файл не даёт запуститься двум помощникам
-    try:
-        good3 = (not should_self_migrate("1.7.8.2", (1, 7, 8, 3), False)
-                 and should_self_migrate("1.7.8.3", (1, 7, 8, 3), False)
-                 and should_self_migrate("1.7.8.3", None, False)
-                 and not should_self_migrate("1.7.8.3", (1, 7, 8, 3), True)
-                 # локальная новее публикуемой (откат релиза): миграция
-                 # качает пакет LATEST-релиза — это был бы откат на старую
-                 # сборку, отступаем
-                 and not should_self_migrate("1.7.8.1.2", (1, 7, 8, 1), False)
-                 and should_self_migrate("1.7.8.1", (1, 7, 8, 1), False))
-        ok &= good3
-        print(f"  [{'OK ' if good3 else 'FAIL'}] миграция: отступает при "
-              f"новой версии на сервере и при уже идущей установке")
-    except Exception as exc:
-        ok = False
-        print(f"  [FAIL] миграция (should_self_migrate): {exc}")
-    # lock-файл помощника: второй помощник не запускается
-    try:
-        import tempfile as _tf2
-        d_lock = _tf2.mkdtemp()
-        exe_l = os.path.join(d_lock, "WCT.exe")
-        open(exe_l, "w").close()
-        tmp_l = exe_l + ".update.zip"
-        open(tmp_l, "w").close()
-        spawned = []
-        real_popen = subprocess.Popen
-        subprocess.Popen = lambda *a, **k: spawned.append(1) or None
+        saved_get = check_latest_release.__globals__["_http_get"]
         try:
-            first = spawn_update_helper(exe_l, tmp_l, "9.9.9")
-            second = spawn_update_helper(exe_l, tmp_l, "9.9.9")
+            check_latest_release.__globals__["_http_get"] = (
+                lambda url, timeout=8: json.dumps({
+                    "tag_name": "v9.9.9",
+                    "assets": [{"name": "WurmChatTranslator.zip", "size": 12345}],
+                }))
+            good = check_latest_release() == (9, 9, 9)
         finally:
-            subprocess.Popen = real_popen
-        good4 = (first is True and second is False
-                 and len(spawned) == 1
-                 and os.path.isfile(exe_l + ".install.lock"))
-        ok &= good4
-        print(f"  [{'OK ' if good4 else 'FAIL'}] автообновление: lock-файл — "
-              f"второй помощник не запущен")
-    except Exception as exc:
-        ok = False
-        print(f"  [FAIL] автообновление (lock): {exc}")
-    # убитый помощник оставляет lock и недоустановленные zip — уборка
-    # трогает только давно не менявшееся
-    try:
-        import time as _time
-        d_st = _tf2.mkdtemp()
-        exe_s = os.path.join(d_st, "WCT.exe")
-        open(exe_s, "w").close()
-        for suf in (".install.lock", ".migrate.zip", ".update.zip"):
-            open(exe_s + suf, "w").close()
-            os.utime(exe_s + suf, (_time.time() - 3600, _time.time() - 3600))
-        cleanup_stale_install_artifacts(exe_s)
-        good5 = all(not os.path.exists(exe_s + s2)
-                    for s2 in (".install.lock", ".migrate.zip", ".update.zip"))
-        # свежий lock не трогаем
-        open(exe_s + ".install.lock", "w").close()
-        cleanup_stale_install_artifacts(exe_s)
-        good5 = good5 and os.path.isfile(exe_s + ".install.lock")
-        ok &= good5
-        print(f"  [{'OK ' if good5 else 'FAIL'}] автообновление: уборка "
-              f"вислых lock/zip, свежий lock не тронут")
-    except Exception as exc:
-        ok = False
-        print(f"  [FAIL] автообновление (уборка): {exc}")
-    # проверка целостности скачанного архива: открывается как zip, внутри
-    # exe и _internal, сверка с размером ассета из API
-    try:
-        import tempfile as _tf
-        import zipfile as _zf
-        d_bad = _tf.mkdtemp()
-        bad = os.path.join(d_bad, "bad.zip")
-        with open(bad, "wb") as _f:
-            _f.write(b"MZ" + b"\0" * 3_500_000)
-        d_ok = _tf.mkdtemp()
-        ok_zip = os.path.join(d_ok, "ok.zip")
-        with _zf.ZipFile(ok_zip, "w") as _z:
-            _z.writestr("WurmChatTranslator.exe", b"MZ" + b"\0" * 100)
-            _z.writestr("_internal/python313.dll", b"\0" * 1_100_000)
-        d_noexe = _tf.mkdtemp()
-        noexe_zip = os.path.join(d_noexe, "noexe.zip")
-        with _zf.ZipFile(noexe_zip, "w") as _z:
-            _z.writestr("_internal/python313.dll", b"\0" * 1_100_000)
-        good = (not _zip_is_valid_update(bad)
-                and _zip_is_valid_update(ok_zip)
-                and not _zip_is_valid_update(ok_zip, os.path.getsize(ok_zip) + 1)
-                and not _zip_is_valid_update(noexe_zip)
-                and not _zip_is_valid_update(bad + ".missing"))
-        os.unlink(bad)
-        os.unlink(ok_zip)
-        os.unlink(noexe_zip)
+            check_latest_release.__globals__["_http_get"] = saved_get
+        removed = (
+            "download_update", "build_update_script", "spawn_update_helper",
+            "spawn_migrate_helper", "should_self_migrate",
+            "cleanup_stale_install_artifacts", "_zip_is_valid_update",
+        )
+        good = good and all(name not in globals() for name in removed)
+        good = good and "update_skipped" in DEFAULTS and "auto_update" not in DEFAULTS
         ok &= good
-        print(f"  [{'OK ' if good else 'FAIL'}] автообновление: проверка "
-              f"целостности скачанного архива (zip, exe + _internal, размер)")
+        print(f"  [{'OK ' if good else 'FAIL'}] обновления: проверка версии, "
+              f"только ссылка на релиз, без скачивания и перезапуска")
     except Exception as exc:
         ok = False
-        print(f"  [FAIL] автообновление: проверка файла: {exc}")
-    # парсинг ответа API релиза: версия и размер ассета
-    try:
-        _saved_hg = latest_release_info.__globals__['_http_get']
-        latest_release_info.__globals__['_http_get'] = (
-            lambda url, timeout=8: json.dumps({
-                "tag_name": "v9.9.9",
-                "assets": [{"name": "WurmChatTranslator.zip", "size": 12345},
-                           {"name": "WurmChatTranslator.exe", "size": 999},
-                           {"name": "readme.txt", "size": 1}]}))
-        good = (latest_release_info() == ((9, 9, 9), 12345)
-                and check_latest_release() == (9, 9, 9))
-        latest_release_info.__globals__['_http_get'] = _saved_hg
-        ok &= good
-        print(f"  [{'OK ' if good else 'FAIL'}] автообновление: разбор ответа "
-              f"API — версия и размер ассета")
-    except Exception as exc:
-        ok = False
-        print(f"  [FAIL] автообновление: разбор API: {exc}")
+        print(f"  [FAIL] обновления: {exc}")
     # статус переводчика: вместо «нет данных» — понятные состояния
     try:
         _saved_be = TRANSLATOR_STATE.get("backend")

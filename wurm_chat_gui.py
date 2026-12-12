@@ -51,7 +51,7 @@ except Exception:                     # pystray не обязателен — б
     HAVE_TRAY = False
 
 APP_TITLE = "Wurm Chat — переводчик"
-APP_VERSION = "1.7.9.0"
+APP_VERSION = "1.7.9.1"
 # В exe (PyInstaller) __file__ живёт во временной папке распаковки — пути к
 # конфигу и debug-логу берём рядом с исполняемым файлом.
 APP_DIR = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
@@ -2103,7 +2103,6 @@ DEFAULTS = {
     "sound_channels": [],   # каналы со звуком на новые сообщения (иконка 🔊)
     "notify_channels": [],  # каналы с уведомлениями на новые сообщения (🔔)
     "update_skipped": "",  # версия, о которой пользователь просил не напоминать
-    "gap_lines": True,      # пустая строка-разделитель между сообщениями
     "alerts": [],                      # сигналы: channels/pattern/enabled/...
 }
 # Сигнал по умолчанию: фраза археологии «можно копать центр бывшего дида»
@@ -2360,7 +2359,6 @@ I18N = {
         "search_hint": "Двойной клик по результату — перейти ко вкладке",
         "tray_show": "Показать",
         "tray_quit": "Выход",
-        "opt_gap": "Пустая строка-разделитель между сообщениями",
         "update_ask_title": "Доступна новая версия",
         "update_ask_msg": "Вышла версия {new} (у вас {cur}).\nОткрыть страницу загрузки?",
         "btn_check_updates": "Проверить обновления",
@@ -2541,7 +2539,6 @@ I18N = {
         "search_hint": "Double-click a result to jump to its tab",
         "tray_show": "Show",
         "tray_quit": "Exit",
-        "opt_gap": "Blank separator line between messages",
         "update_ask_title": "Update available",
         "update_ask_msg": "Version {new} is available (you have {cur}).\nOpen the download page?",
         "btn_check_updates": "Check for updates",
@@ -2723,7 +2720,6 @@ I18N = {
         "search_hint": "Duplo clique num resultado para ir à aba",
         "tray_show": "Mostrar",
         "tray_quit": "Sair",
-        "opt_gap": "Linha em branco separando as mensagens",
         "update_ask_title": "Nova versão disponível",
         "update_ask_msg": "Versão {new} disponível (você tem {cur}).\nAbrir a página de download?",
         "btn_check_updates": "Verificar atualizações",
@@ -2911,7 +2907,6 @@ I18N = {
         "search_hint": "Doppelklick auf ein Ergebnis springt zum Tab",
         "tray_show": "Anzeigen",
         "tray_quit": "Beenden",
-        "opt_gap": "Leerzeile zwischen den Nachrichten",
         "update_ask_title": "Neue Version verfügbar",
         "update_ask_msg": "Version {new} ist verfügbar (installiert: {cur}).\nDownload-Seite öffnen?",
         "btn_check_updates": "Nach Updates suchen",
@@ -3096,7 +3091,6 @@ I18N = {
         "search_hint": "Doble clic en un resultado para ir a su pestaña",
         "tray_show": "Mostrar",
         "tray_quit": "Salir",
-        "opt_gap": "Línea en blanco separando los mensajes",
         "update_ask_title": "Nueva versión disponible",
         "update_ask_msg": "Versión {new} disponible (tienes {cur}).\n¿Abrir la página de descarga?",
         "btn_check_updates": "Buscar actualizaciones",
@@ -3283,7 +3277,6 @@ I18N = {
         "search_hint": "Double-clic sur un résultat pour aller à son onglet",
         "tray_show": "Afficher",
         "tray_quit": "Quitter",
-        "opt_gap": "Ligne vide séparant les messages",
         "update_ask_title": "Nouvelle version disponible",
         "update_ask_msg": "Version {new} disponible (vous avez {cur}).\nOuvrir la page de téléchargement ?",
         "btn_check_updates": "Rechercher des mises à jour",
@@ -3459,7 +3452,6 @@ I18N = {
         "search_hint": "双击结果跳转到对应标签页",
         "tray_show": "显示",
         "tray_quit": "退出",
-        "opt_gap": "消息之间的空分隔行",
         "update_ask_title": "新版本可用",
         "update_ask_msg": "新版本 {new} 可用（当前 {cur}）。\n打开下载页面？",
         "btn_check_updates": "检查更新",
@@ -4472,8 +4464,6 @@ def run_gui():
     def render_entry(txt, entry):
         """Вставить одно сообщение в виджет с учётом текущих галочек."""
         drop_empty_hint(txt)
-        # пустая строка-разделитель между сообщениями — опция из настроек
-        gap = "\n" if cfg.get("gap_lines", True) else ""
         t, name, original, translated, _src = entry
         # запоминаем строку, с которой начнётся запись — по ней ПКМ найдёт её
         start_line = int(str(txt.index("end-1c")).split(".")[0])
@@ -4499,18 +4489,15 @@ def run_gui():
             txt.insert("end", original + "\n", "orig")
             if tr_var.get() and original:
                 txt.insert("end", tr("msg_untranslated") + "\n", "err")
-            txt.insert("end", gap)
         elif translated == original:
             # сообщение без перевода (уже на языке, языковой канал «как есть»)
-            # — пустую строку-разделитель не добавляем, интервал не нужен
+            # — выводим одной строкой, как есть
             txt.insert("end", original + "\n")
         elif orig_var.get():
             txt.insert("end", original + "\n", "orig")
             txt.insert("end", translated + "\n")
-            txt.insert("end", gap)
         else:
             txt.insert("end", translated + "\n")    # только перевод
-            txt.insert("end", gap)
         if mention:
             txt.tag_add("mention", f"{start_line}.0", "end-1c")
 
@@ -4521,7 +4508,6 @@ def run_gui():
     def render_past_entry(txt, entry):
         """Одно сообщение «прошлого»: тот же вид, что у render_entry, но всё
         со стилем past — сразу ясно, что строка не из текущего потока."""
-        gap = "\n" if cfg.get("gap_lines", True) else ""
         t, name, original, translated, _src = entry
         # запись «прошлого» — такая же цель для ПКМ, как и живая: запоминаем
         start_line = int(str(txt.index("end-1c")).split(".")[0])
@@ -4538,10 +4524,8 @@ def run_gui():
         elif orig_var.get():
             txt.insert("end", original + "\n", ("orig", "past"))
             txt.insert("end", translated + "\n", "past")
-            txt.insert("end", gap, "past")
         else:
             txt.insert("end", translated + "\n", "past")
-            txt.insert("end", gap, "past")
 
     def render_past_block(txt, block):
         """Заголовок + строки блока «прошлого» в конец виджета."""
@@ -5192,7 +5176,6 @@ def run_gui():
 
         cur_var = tk.BooleanVar(value=bool(cfg.get("translate_currency", True)))
         copy_var = tk.BooleanVar(value=bool(cfg.get("auto_copy_reply", True)))
-        gap_var = tk.BooleanVar(value=bool(cfg.get("gap_lines", True)))
         snd_ids = list(BUILTIN_SOUNDS)
         snd_names = [tr(f"snd_{s}") for s in snd_ids]
         cur_snd = cfg.get("sound") or "beep"
@@ -5210,11 +5193,6 @@ def run_gui():
             if worker is not None:
                 worker.cache.clear()
 
-        def apply_gap():
-            cfg["gap_lines"] = bool(gap_var.get())
-            save_config(cfg)
-            refresh_view()      # отступ применяется и к уже выведенным строкам
-
         def apply_sound(_e=None):
             cfg["sound"] = snd_ids[snd_names.index(snd_var.get())] \
                 if snd_var.get() in snd_names else "beep"
@@ -5231,9 +5209,6 @@ def run_gui():
         ttk.Checkbutton(box, text=tr("opt_auto_copy"),
                         variable=copy_var, command=apply).pack(anchor="w",
                                                                pady=2)
-        ttk.Checkbutton(box, text=tr("opt_gap"),
-                        variable=gap_var, command=apply_gap).pack(anchor="w",
-                                                                  pady=2)
         # Ручная проверка показывает результат всегда; при новой версии
         # предлагает только открыть страницу загрузки в браузере.
         ttk.Button(box, text=tr("btn_check_updates"),

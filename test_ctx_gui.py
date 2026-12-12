@@ -165,6 +165,10 @@ def step_click_freedom(root):
     check("Freedom: перевод в виджете", txt is not None)
     if txt is None:
         return
+    # «end-1c» исключает служебный последний \n виджета Tk, но сохраняет
+    # переводы строк, добавленные самим приложением.
+    check("Freedom: после перевода нет пустой строки-разделителя",
+          "\n\n" not in txt.get("1.0", "end-1c"))
     if right_click_on(root, txt, "ПЕР:hello my friends", "Freedom"):
         menu = shown_menus[-1]
         check("Freedom: пункт «Ответить»",
